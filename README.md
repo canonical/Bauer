@@ -133,10 +133,10 @@ From the repository root:
 
 ```bash
 task build
-task run-server
+task run
 ```
 
-`task run-server` reads the credentials from your environment (exported shell variables and/or the `.env` / `.env.local` files).
+`task run` reads the credentials from your environment (exported shell variables and/or the `.env` / `.env.local` files).
 ```bash
 ./bauer-api
 ```
