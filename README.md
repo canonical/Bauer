@@ -99,15 +99,15 @@ Current execution modes:
 
 ### OpenRouter
 
-The model that applies the suggestions is called through [OpenRouter](https://openrouter.ai). It must support tool calling.
+The model that applies the suggestions is called through [OpenRouter](https://openrouter.ai). It must support tool calling. The default is a low-cost DeepSeek model because the prompt already spells out every step; set `openrouter-model` / `APP_OPENROUTER_MODEL` to use a different one (for example `anthropic/claude-sonnet-5.5` for harder pages).
 
 | Environment variable                         | Purpose                                                                                       |
 | -------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | `APP_OPENROUTER_TOKEN_VALUE`                 | API key, set from the charm secret option `openrouter-token`                                  |
 | `APP_OPENROUTER_TOKEN` / `OPENROUTER_TOKEN`  | API key for local development (`.env.local` is loaded by `task`)                              |
-| `APP_OPENROUTER_MODEL`                       | Model ID, from the charm option `openrouter-model` (default `anthropic/claude-sonnet-5.5`)    |
+| `APP_OPENROUTER_MODEL`                       | Model ID, from the charm option `openrouter-model` (default `deepseek/deepseek-v4.1-flash-1017`)    |
 
-The model can only read and edit files inside the cloned repository (it has no shell, and cannot touch `.git` or `.github`), and each run is limited to 20 minutes. Always review the pull request: the changes are AI-generated. A typical run costs cents, and the cost is printed by the CLI and logged by the API.
+The model can only read and edit files inside the cloned repository (it has no shell, and cannot touch `.git` or `.github`), and each run is limited to 20 minutes. Always review the pull request: the changes are AI-generated. A typical run with the default model costs well under a cent, and the cost is printed by the CLI and logged by the API.
 
 
 ## API usage

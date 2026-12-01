@@ -41,7 +41,7 @@ config:
     openrouter-model:
       type: string
       description: OpenRouter model ID that applies document suggestions. Must support tool calling.
-      default: "anthropic/claude-sonnet-5.5"
+      default: "deepseek/deepseek-v4.1-flash-1017"
     project-id:
       type: string
       description: Google service account project_id.

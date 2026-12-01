@@ -17,8 +17,11 @@ const (
 	// DefaultBaseURL is the OpenRouter API root.
 	DefaultBaseURL = "https://openrouter.ai/api/v1"
 
-	// DefaultModel is used when no model is configured. It must support tool calling.
-	DefaultModel = "anthropic/claude-sonnet-5.5"
+	//
+	// DefaultModel is used when no model is configured. It must support tool
+	// calling.
+	// deepseek-v4.1-flash-1017(about $0.005 per run versus about $0.10 for Sonnet).
+	DefaultModel = "deepseek/deepseek-v4.1-flash-1017"
 
 	maxAttempts      = 3
 	maxResponseBytes = 16 << 20
