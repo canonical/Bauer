@@ -12,6 +12,10 @@ type GitHubSetupInput struct {
 	GitHubToken   string
 	BranchPrefix  string
 	LocalRepoPath string
+
+	// BranchName, when set, is used verbatim instead of a timestamped name
+	// derived from BranchPrefix. Deterministic names make jobs idempotent.
+	BranchName string
 }
 
 // GitHubSetupOutput represents the result of GitHub setup phase
@@ -61,7 +65,10 @@ func SetupGitHubPhase(input GitHubSetupInput) (*GitHubSetupOutput, error) {
 	logger.Info("github setup: default branch detected", "branch", defaultBranch)
 
 	// Create feature branch
-	branchName := fmt.Sprintf("%s/doc-suggestions-%d", input.BranchPrefix, time.Now().Unix())
+	branchName := input.BranchName
+	if branchName == "" {
+		branchName = fmt.Sprintf("%s/doc-suggestions-%d", input.BranchPrefix, time.Now().Unix())
+	}
 	if err := CreateFeatureBranch(input.LocalRepoPath, branchName); err != nil {
 		return nil, fmt.Errorf("failed to create feature branch: %w", err)
 	}

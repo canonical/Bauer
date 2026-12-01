@@ -2,6 +2,7 @@ package github
 
 import (
 	"bauer/internal/env"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os/exec"
@@ -187,4 +188,43 @@ func GetBranchStatus(localPath, branchName string) (*BranchStatus, error) {
 	}
 
 	return status, nil
+}
+
+// OpenPullRequest identifies an open pull request.
+type OpenPullRequest struct {
+	Number int    `json:"number"`
+	URL    string `json:"url"`
+	Title  string `json:"title"`
+}
+
+// FindOpenPullRequest returns the open pull request whose head branch is
+// headBranch, or nil if there is none. Requires gh CLI authentication.
+func FindOpenPullRequest(owner, repo, headBranch string) (*OpenPullRequest, error) {
+	cmd := ghCommand("pr", "list",
+		"--repo", fmt.Sprintf("%s/%s", owner, repo),
+		"--head", headBranch,
+		"--state", "open",
+		"--json", "number,url,title",
+		"--limit", "1",
+	)
+	output, err := cmd.Output()
+	if err != nil {
+		stderr := ""
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			stderr = string(exitErr.Stderr)
+		}
+		return nil, fmt.Errorf("failed to list pull requests for %s: %w, output: %s", headBranch, err, stderr)
+	}
+	return parseOpenPullRequest(output)
+}
+
+func parseOpenPullRequest(output []byte) (*OpenPullRequest, error) {
+	var prs []OpenPullRequest
+	if err := json.Unmarshal(output, &prs); err != nil {
+		return nil, fmt.Errorf("failed to parse pull request list: %w", err)
+	}
+	if len(prs) == 0 {
+		return nil, nil
+	}
+	return &prs[0], nil
 }

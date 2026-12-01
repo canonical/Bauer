@@ -143,6 +143,16 @@ task run
 
 The server listens on the port set by the `APP_PORT` environment variable (injected by the `go-framework` charm), defaulting to `:8080` when it is not set.
 
+### Idempotency
+
+A job is identified by the target repository plus the Google Doc and tab. Equivalent spellings map to the same job: a bare doc ID or a full Docs URL, any capitalization of the repository, and ignored URL parameters such as `usp=sharing`.
+
+- **Duplicate while running:** a second request for the same job returns `409` and does not start another run. Parse-only requests are never blocked.
+- **PR already open:** if an open pull request for the job exists, the request returns `200` with `"status":"skipped"` and that PR's URL. This is checked before the repository is cloned or the model is called, so repeat triggers are free. If the check itself fails, the request fails rather than risk a duplicate PR.
+- **Merged or closed PRs do not block a re-run.** If the document gets new suggestions after the earlier PR was merged, triggering again opens a new PR.
+- **Branch name:** each job pushes to a fixed branch, `<branch_prefix>/doc-suggestions-<12-char job key>`, so a retry after a partial failure reuses it. A leftover branch is replaced with `--force-with-lease`, which refuses if someone else pushed to it in the meantime. Use the same `branch_prefix` on every call for a job, because the existing-PR check looks the branch up by name.
+- **Limit:** the running-job guard is in memory, so with several API units it only de-duplicates requests that reach the same unit.
+
 ### Endpoints
 
 #### GET /api/v1
@@ -180,7 +190,9 @@ Notes:
 Responses:
 
 - `201 Created` with `{"code":201,"status":"success","pull_request_url":"...","branch":"..."}` when the pull request was opened.
+- `200 OK` with `"status":"skipped"`, the existing `pull_request_url` and a `warning` when an **open pull request already exists** for this repository and document. Nothing is cloned and the model is not called.
 - `200 OK` with `"status":"partial"` or `"success"`, no `pull_request_url` and a `warnings` list when there was nothing to open a pull request for (the document had no suggestions, or the model changed no files).
+- `409 Conflict` with `"status":"in_progress"` when an identical job is already running. Retry later, or wait for the first request to finish.
 - `400 Bad Request` for invalid JSON or missing `doc_id` / `github_repo`.
 - `500 Internal Server Error` if GitHub auth or the OpenRouter token is not configured, or the workflow fails (including the model failing to finish). Nothing is pushed in that case.
 

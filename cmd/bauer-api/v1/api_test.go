@@ -11,6 +11,7 @@ import (
 	"bauer/cmd/bauer-api/types"
 	"bauer/internal/config"
 	"bauer/internal/orchestrator"
+	"bauer/internal/workflow"
 )
 
 // mockOrchestrator is a test double for orchestrator.Orchestrator. It lets the
@@ -127,4 +128,92 @@ func TestPost_RequiresOpenRouterToken(t *testing.T) {
 	if resp.Error != "model provider not configured" {
 		t.Errorf("error = %q", resp.Error)
 	}
+}
+
+func TestJobTracker(t *testing.T) {
+	tr := newJobTracker()
+
+	release, ok := tr.start("job-a")
+	if !ok {
+		t.Fatal("first start must succeed")
+	}
+	if _, ok := tr.start("job-a"); ok {
+		t.Fatal("a second start of the same job must be rejected")
+	}
+	if _, ok := tr.start("job-b"); !ok {
+		t.Fatal("a different job must not be blocked")
+	}
+
+	release()
+	release() // releasing twice must be harmless
+	if _, ok := tr.start("job-a"); !ok {
+		t.Fatal("the job must be startable again after release")
+	}
+}
+
+// TestPost_RejectsDuplicateInFlightJob verifies that a second request for a job
+// that is already running gets a 409 and never reaches the orchestrator.
+func TestPost_RejectsDuplicateInFlightJob(t *testing.T) {
+	t.Setenv("APP_GITHUB_TOKEN", "test-token")
+
+	key, err := workflow.JobKey("canonical/canonical.com", "doc-123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, ok := inflight.start(key)
+	if !ok {
+		t.Fatal("test setup: job already running")
+	}
+	defer release()
+
+	// The same job spelled differently (full URL, different repo case) must collide.
+	body := []byte(`{"doc_id":"https://docs.google.com/document/d/doc-123/edit","github_repo":"Canonical/canonical.com"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+
+	orch := &countingOrchestrator{}
+	rc := newRouteConfig(orch, t.TempDir())
+	rc.APIConfig.OpenRouterToken = "test-token"
+
+	WorkflowPost(rc)(rec, withRequestID(req, "test-request-id"))
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusConflict, rec.Body.String())
+	}
+	var resp types.WorkflowResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Status != "in_progress" || resp.Error == "" {
+		t.Errorf("response = %+v", resp)
+	}
+	if orch.calls != 0 {
+		t.Errorf("orchestrator ran %d times for a duplicate request", orch.calls)
+	}
+}
+
+// TestPost_ParseOnlyIsNotDeduplicated verifies parse-only requests, which have no
+// side effects, are never blocked by a running job.
+func TestPost_ParseOnlyIsNotDeduplicated(t *testing.T) {
+	key, _ := workflow.JobKey("canonical/canonical.com", "doc-123")
+	release, _ := inflight.start(key)
+	defer release()
+
+	body := []byte(`{"doc_id":"doc-123","github_repo":"canonical/canonical.com","parse_only":true}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+
+	mock := &mockOrchestrator{result: &orchestrator.OrchestrationResult{ParseResult: &orchestrator.ParseResult{}}}
+	WorkflowPost(newRouteConfig(mock, t.TempDir()))(rec, withRequestID(req, "test-request-id"))
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+}
+
+type countingOrchestrator struct{ calls int }
+
+func (c *countingOrchestrator) Execute(_ context.Context, _ *config.Config) (*orchestrator.OrchestrationResult, error) {
+	c.calls++
+	return nil, context.Canceled
 }

@@ -10,6 +10,7 @@ import (
 
 	"bauer/internal/config"
 	"bauer/internal/gdocs"
+	"bauer/internal/github"
 	"bauer/internal/openrouter"
 	"bauer/internal/orchestrator"
 )
@@ -238,5 +239,152 @@ func TestSuggestionsLabel(t *testing.T) {
 				t.Errorf("suggestionsLabel() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestJobKey(t *testing.T) {
+	base, err := JobKey("canonical/ubuntu.com", "doc-abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	same := []struct{ name, repo, doc string }{
+		{"https repo url", "https://github.com/canonical/ubuntu.com", "doc-abc"},
+		{"ssh repo url", "git@github.com:canonical/ubuntu.com.git", "doc-abc"},
+		{"repo capitalization", "Canonical/Ubuntu.com", "doc-abc"},
+		{"full doc url", "canonical/ubuntu.com", "https://docs.google.com/document/d/doc-abc/edit"},
+		{"doc url with ignored params", "canonical/ubuntu.com", "https://docs.google.com/document/d/doc-abc/edit?usp=sharing#heading"},
+	}
+	for _, tt := range same {
+		t.Run("same: "+tt.name, func(t *testing.T) {
+			got, err := JobKey(tt.repo, tt.doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != base {
+				t.Errorf("JobKey = %q, want %q", got, base)
+			}
+		})
+	}
+
+	different := []struct{ name, repo, doc string }{
+		{"other repo", "canonical/other", "doc-abc"},
+		{"other doc", "canonical/ubuntu.com", "doc-xyz"},
+		{"other tab", "canonical/ubuntu.com", "doc-abc?tab=t.1"},
+	}
+	for _, tt := range different {
+		t.Run("different: "+tt.name, func(t *testing.T) {
+			got, err := JobKey(tt.repo, tt.doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got == base {
+				t.Errorf("JobKey = %q, must differ from the base job", got)
+			}
+		})
+	}
+
+	if _, err := JobKey("not a repo", "doc-abc"); err == nil {
+		t.Error("expected an error for an invalid repo")
+	}
+	if _, err := JobKey("canonical/ubuntu.com", "  "); err == nil {
+		t.Error("expected an error for an empty doc ID")
+	}
+}
+
+func TestJobBranch(t *testing.T) {
+	if got := jobBranch("bauer", "abc123"); got != "bauer/doc-suggestions-abc123" {
+		t.Errorf("jobBranch = %q", got)
+	}
+	if got := jobBranch("", "abc123"); got != "bauer/doc-suggestions-abc123" {
+		t.Errorf("empty prefix should default to bauer, got %q", got)
+	}
+}
+
+// stubGitHub replaces the GitHub seams for the duration of a test.
+func stubGitHub(t *testing.T, find func(owner, repo, branch string) (*github.OpenPullRequest, error)) {
+	t.Helper()
+	origAuth, origFind := setupGitHubAuth, findOpenPullRequest
+	setupGitHubAuth = func(string) error { return nil }
+	findOpenPullRequest = find
+	t.Cleanup(func() { setupGitHubAuth, findOpenPullRequest = origAuth, origFind })
+}
+
+func withSuggestions() *orchestrator.OrchestrationResult {
+	result := parseResultWith(1)
+	result.ExtractionResult = &gdocs.ProcessingResult{
+		DocumentTitle: "Doc",
+		GroupedSuggestions: []gdocs.LocationGroupedSuggestions{{
+			Suggestions: []gdocs.GroupedActionableSuggestion{{ID: "s1"}},
+		}},
+	}
+	return result
+}
+
+func TestExecuteWorkflow_SkipsWhenOpenPullRequestExists(t *testing.T) {
+	var gotOwner, gotRepo, gotBranch string
+	stubGitHub(t, func(owner, repo, branch string) (*github.OpenPullRequest, error) {
+		gotOwner, gotRepo, gotBranch = owner, repo, branch
+		return &github.OpenPullRequest{Number: 7, URL: "https://github.com/owner/repo/pull/7", Title: "Apply BAU suggestions"}, nil
+	})
+
+	localPath := filepath.Join(t.TempDir(), "clone")
+	output, err := ExecuteWorkflow(context.Background(), WorkflowInput{
+		DocID:           "doc-123",
+		GitHubRepo:      "owner/repo",
+		GitHubToken:     "token",
+		OpenRouterToken: "test-token",
+		BranchPrefix:    "bauer",
+		OutputDir:       t.TempDir(),
+		LocalRepoPath:   localPath,
+	}, &mockOrchestrator{result: withSuggestions()})
+	if err != nil {
+		t.Fatalf("ExecuteWorkflow: %v", err)
+	}
+
+	if output.Status != StatusSkipped {
+		t.Errorf("Status = %q, want %q", output.Status, StatusSkipped)
+	}
+	if output.FinalizationInfo.PullRequest.URL != "https://github.com/owner/repo/pull/7" || output.FinalizationInfo.PullRequest.Number != 7 {
+		t.Errorf("existing PR not reported: %+v", output.FinalizationInfo.PullRequest)
+	}
+	if len(output.Warnings) == 0 || !strings.Contains(output.Warnings[0], "already exists") {
+		t.Errorf("warnings = %v", output.Warnings)
+	}
+
+	key, _ := JobKey("owner/repo", "doc-123")
+	if gotOwner != "owner" || gotRepo != "repo" || gotBranch != "bauer/doc-suggestions-"+key {
+		t.Errorf("looked up %s/%s@%s, want owner/repo@bauer/doc-suggestions-%s", gotOwner, gotRepo, gotBranch, key)
+	}
+	if output.ModelInfo.Model != "" || output.ModelInfo.Turns != 0 {
+		t.Errorf("the model must not run when a PR already exists: %+v", output.ModelInfo)
+	}
+	if _, statErr := os.Stat(localPath); !os.IsNotExist(statErr) {
+		t.Errorf("the repository must not be cloned when a PR already exists (stat err: %v)", statErr)
+	}
+}
+
+func TestExecuteWorkflow_FailsClosedWhenPullRequestLookupFails(t *testing.T) {
+	stubGitHub(t, func(string, string, string) (*github.OpenPullRequest, error) {
+		return nil, context.DeadlineExceeded
+	})
+
+	localPath := filepath.Join(t.TempDir(), "clone")
+	output, err := ExecuteWorkflow(context.Background(), WorkflowInput{
+		DocID:           "doc-123",
+		GitHubRepo:      "owner/repo",
+		GitHubToken:     "token",
+		OpenRouterToken: "test-token",
+		OutputDir:       t.TempDir(),
+		LocalRepoPath:   localPath,
+	}, &mockOrchestrator{result: withSuggestions()})
+	if err == nil {
+		t.Fatal("expected an error when the existing-PR check cannot be completed")
+	}
+	if output.Status != "failed" {
+		t.Errorf("Status = %q, want failed", output.Status)
+	}
+	if _, statErr := os.Stat(localPath); !os.IsNotExist(statErr) {
+		t.Error("the repository must not be cloned when the PR check failed")
 	}
 }

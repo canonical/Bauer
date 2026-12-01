@@ -94,6 +94,28 @@ func WorkflowPost(rc types.RouteConfig) func(w http.ResponseWriter, r *http.Requ
 			"doc_id", payload.DocID,
 		)
 
+		// Reject a duplicate while the same job is already running. Parse-only
+		// requests have no side effects, and an unparsable repo/doc is left for
+		// the workflow to report.
+		if !payload.ParseOnly {
+			if jobKey, keyErr := workflow.JobKey(payload.GitHubRepo, payload.DocID); keyErr == nil {
+				release, started := inflight.start(jobKey)
+				if !started {
+					slog.Warn("duplicate workflow request rejected", "requestID", requestID, "job", jobKey)
+					resp := &types.WorkflowResponse{
+						Code:   http.StatusConflict,
+						Status: "in_progress",
+						Error:  "an identical job is already running for this repository and document",
+					}
+					if err := resp.Render(w, r); err != nil {
+						slog.Error("error writing response", "error", err.Error(), "requestID", requestID)
+					}
+					return
+				}
+				defer release()
+			}
+		}
+
 		// The local clone is only needed for the duration of the workflow.
 		defer func() {
 			slog.Info("cleaning up local repository", "local_path", input.LocalRepoPath, "for requestID", requestID)
@@ -125,9 +147,10 @@ func WorkflowPost(rc types.RouteConfig) func(w http.ResponseWriter, r *http.Requ
 		)
 
 		// 201 when something was created (a PR, or the parse result in parse-only
-		// mode); 200 when the run completed but there was nothing to open a PR for.
+		// mode); 200 when nothing new was created: the run found nothing to
+		// change, or an open PR already existed and the run was skipped.
 		code := http.StatusCreated
-		if !payload.ParseOnly && out.FinalizationInfo.PullRequest.URL == "" {
+		if !payload.ParseOnly && (out.FinalizationInfo.PullRequest.URL == "" || out.Status == workflow.StatusSkipped) {
 			code = http.StatusOK
 		}
 		resp := &types.WorkflowResponse{

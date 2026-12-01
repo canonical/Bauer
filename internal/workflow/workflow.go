@@ -2,6 +2,8 @@ package workflow
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +24,42 @@ import (
 
 // agentTimeout bounds how long the model may spend applying suggestions.
 const agentTimeout = 20 * time.Minute
+
+// StatusSkipped is the workflow status when an open pull request already exists
+// for the job, so no new run was started.
+const StatusSkipped = "skipped"
+
+// Seams for tests; they must not be reassigned in production code.
+var (
+	setupGitHubAuth     = github.SetupGitHubAuth
+	findOpenPullRequest = github.FindOpenPullRequest
+)
+
+// JobKey returns a stable identifier for "apply this document tab to this
+// repository". Equivalent spellings of the same job (bare doc ID or full URL,
+// any capitalization of the repository) map to the same key.
+func JobKey(githubRepo, docID string) (string, error) {
+	repo, err := github.ParseGitHubRepo(githubRepo)
+	if err != nil {
+		return "", err
+	}
+	id, tab := gdocs.ParseDocIDAndTab(docID)
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", errors.New("document ID is empty")
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(repo.Owner+"/"+repo.Name) + "\n" + id + "\n" + tab))
+	return hex.EncodeToString(sum[:])[:12], nil
+}
+
+// jobBranch is the deterministic branch a job pushes to. The prefix is only a
+// namespace; the key is what makes the job unique.
+func jobBranch(prefix, jobKey string) string {
+	if prefix == "" {
+		prefix = "bauer"
+	}
+	return fmt.Sprintf("%s/doc-suggestions-%s", prefix, jobKey)
+}
 
 // WorkflowInput represents the input for a complete workflow execution
 type WorkflowInput struct {
@@ -239,7 +277,7 @@ func ExecuteWorkflow(ctx context.Context, input WorkflowInput, orch orchestrator
 		}
 	}
 
-	if err := github.SetupGitHubAuth(token); err != nil {
+	if err := setupGitHubAuth(token); err != nil {
 		output.Status = "failed"
 		output.Errors = append(output.Errors, fmt.Sprintf("failed to setup github auth: %v", err))
 		output.EndTime = time.Now()
@@ -247,11 +285,40 @@ func ExecuteWorkflow(ctx context.Context, input WorkflowInput, orch orchestrator
 		return output, err
 	}
 
+	// Idempotency: if this job already has an open pull request awaiting review,
+	// do nothing. This runs before the repository is cloned and before any model
+	// call, so a repeated trigger costs nothing. Fail closed on lookup errors
+	// rather than risk a duplicate PR.
+	jobKey, err := JobKey(input.GitHubRepo, input.DocID)
+	if err != nil {
+		return output.fail(err, "failed to derive job identity")
+	}
+	branchName := jobBranch(input.BranchPrefix, jobKey)
+	existing, err := findOpenPullRequest(repo.Owner, repo.Name, branchName)
+	if err != nil {
+		return output.fail(err, "failed to check for an existing pull request")
+	}
+	if existing != nil {
+		logger.Info("workflow: open pull request already exists, skipping", "pull_request_url", existing.URL, "branch", branchName)
+		output.Status = StatusSkipped
+		output.RepositoryInfo.Owner = repo.Owner
+		output.RepositoryInfo.Repo = repo.Name
+		output.RepositoryInfo.BranchName = branchName
+		output.FinalizationInfo.PullRequest.URL = existing.URL
+		output.FinalizationInfo.PullRequest.Number = existing.Number
+		output.FinalizationInfo.PullRequest.Title = existing.Title
+		output.Warnings = append(output.Warnings, fmt.Sprintf("an open pull request already exists for this document (%s); no new run was started", existing.URL))
+		output.EndTime = time.Now()
+		output.TotalDuration = output.EndTime.Sub(output.StartTime)
+		return output, nil
+	}
+
 	setupInput := github.GitHubSetupInput{
 		GitHubRepo:    input.GitHubRepo,
 		GitHubToken:   token,
 		BranchPrefix:  input.BranchPrefix,
 		LocalRepoPath: input.LocalRepoPath,
+		BranchName:    branchName,
 	}
 	setupOutput, err := github.SetupGitHubPhase(setupInput)
 	if err != nil {

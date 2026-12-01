@@ -352,9 +352,14 @@ func GetHeadCommitSHA(localPath string) (string, error) {
 	return strings.TrimSpace(string(output)), nil
 }
 
-// PushBranch pushes the specified branch to remote
+// PushBranch pushes the specified branch to remote.
+//
+// Branch names are deterministic per job, so a retry can find a leftover branch
+// from an earlier run that failed after pushing (or whose PR was closed).
+// --force-with-lease replaces it, but refuses if someone pushed to the branch
+// since we last fetched it.
 func PushBranch(localPath, branchName string) error {
-	cmd := gitCommand(localPath, "push", "origin", branchName)
+	cmd := gitCommand(localPath, "push", "--force-with-lease", "origin", branchName)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("failed to push branch %s: %w, output: %s", branchName, err, output)
 	}
