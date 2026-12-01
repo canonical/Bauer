@@ -26,3 +26,15 @@ func TestParseOpenPullRequest(t *testing.T) {
 		}
 	})
 }
+
+func TestParsePRURL(t *testing.T) {
+	owner, repo, number, err := parsePRURL("https://github.com/Ataku-B/canonical.com/pull/2")
+	if err != nil || owner != "Ataku-B" || repo != "canonical.com" || number != "2" {
+		t.Errorf("got %q %q %q, %v", owner, repo, number, err)
+	}
+	for _, bad := range []string{"", "https://github.com/o/r", "https://github.com/o/r/issues/3", "garbage"} {
+		if _, _, _, err := parsePRURL(bad); err == nil {
+			t.Errorf("parsePRURL(%q) should fail", bad)
+		}
+	}
+}
