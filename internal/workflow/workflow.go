@@ -33,6 +33,7 @@ const StatusSkipped = "skipped"
 var (
 	setupGitHubAuth     = github.SetupGitHubAuth
 	findOpenPullRequest = github.FindOpenPullRequest
+	updatePRBody        = github.UpdatePRBody
 )
 
 // JobKey returns a stable identifier for "apply this document tab to this
@@ -125,6 +126,7 @@ type WorkflowOutput struct {
 			Number int
 			Title  string
 		}
+		DemoURL string // base URL of the PR's demo instance
 	} `json:"finalization_info"`
 
 	// Parse-only output
@@ -387,11 +389,9 @@ func ExecuteWorkflow(ctx context.Context, input WorkflowInput, orch orchestrator
 	label := suggestionsLabel(extraction, input.DocID)
 	commitMessage := fmt.Sprintf("Apply BAU suggestions for %s", label)
 	prTitle := commitMessage
-	prBody := prompt.AppendModelReport(
-		prompt.BuildPRDescription(extraction, input.PageRefresh),
-		client.Model(),
-		agentResult.Summary,
-	)
+	summary := prompt.BuildPRDescription(extraction, input.PageRefresh)
+	// The demo URL contains the PR number, so it is added after the PR exists.
+	prBody := prompt.AppendModelReport(summary, client.Model(), agentResult.Summary, "", "")
 
 	finalized, err := github.FinalizeGitHubPhase(github.GitHubFinalizationInput{
 		LocalRepoPath: repoDir,
@@ -415,6 +415,12 @@ func ExecuteWorkflow(ctx context.Context, input WorkflowInput, orch orchestrator
 	output.FinalizationInfo.PullRequest.URL = finalized.PullRequest.URL
 	output.FinalizationInfo.PullRequest.Title = finalized.PullRequest.Title
 
+	suggestedURL := ""
+	if extraction.Metadata != nil {
+		suggestedURL = extraction.Metadata.SuggestedUrl
+	}
+	addDemoLink(output, repo, suggestedURL, summary, client.Model(), agentResult.Summary)
+
 	output.EndTime = time.Now()
 	output.TotalDuration = output.EndTime.Sub(output.StartTime)
 	output.Status = "success"
@@ -426,6 +432,30 @@ func ExecuteWorkflow(ctx context.Context, input WorkflowInput, orch orchestrator
 	)
 
 	return output, nil
+}
+
+// addDemoLink rewrites the PR body so its QA section points at the PR's demo
+// instance. The demo URL contains the PR number, so this can only run once the
+// PR exists. A failure is recorded as a warning rather than an error: the PR is
+// already open and still useful without the link.
+func addDemoLink(output *WorkflowOutput, repo *github.Repository, suggestedURL, summary, model, report string) {
+	number, err := github.PullRequestNumber(output.FinalizationInfo.PullRequest.URL)
+	if err != nil {
+		output.Warnings = append(output.Warnings, fmt.Sprintf("could not determine the pull request number: %v", err))
+		return
+	}
+	output.FinalizationInfo.PullRequest.Number = number
+
+	demoBase := prompt.DemoBaseURL(repo.Name, number)
+	if demoBase == "" {
+		return
+	}
+	body := prompt.AppendModelReport(summary, model, report, demoBase, prompt.PagePath(suggestedURL))
+	if err := updatePRBody(repo.Owner, repo.Name, number, body); err != nil {
+		output.Warnings = append(output.Warnings, fmt.Sprintf("pull request opened, but adding the demo link failed: %v", err))
+		return
+	}
+	output.FinalizationInfo.DemoURL = demoBase
 }
 
 // applySuggestions asks the model to apply the extracted suggestions to the

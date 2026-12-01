@@ -92,7 +92,9 @@ Current execution modes:
 - Creates `bauer-output/bauer-parse-result.json`
 - Clones the target repository and creates a branch
 - Sends the instructions and suggestions to an OpenRouter model, which edits the checkout directly through a small set of sandboxed file tools (list, find, search, read, replace, create)
-- Commits the changes, pushes the branch and opens a pull request whose description includes the model's report
+- Commits the changes, pushes the branch and opens a pull request whose description has the document summary followed by **Done** and **QA** sections
+- The QA section always opens with the standard checklist in [`internal/prompt/templates/pr-qa.md`](internal/prompt/templates/pr-qa.md) (demo link, `dotrun`, local URL, QA guide), followed by the model's change-specific steps. Edit that file to change the checklist
+- Once the PR number is known, rewrites the PR body so the checklist links the PR's demo site, `https://<repo>-<PR number>.demos.haus` (for example `https://canonical-com-3153.demos.haus` for PR 3153 on `canonical.com`), and each change-specific step links the exact page to check, such as `.../solutions/open-source-security`. The page from the document's suggested URL is always included. If updating the PR fails, the PR stays open and a warning is returned
 - Opens no pull request (status `partial`) if the model finishes without changing any file
 
 *GitHub auth and an OpenRouter token are only required when using parse-and-PR mode.

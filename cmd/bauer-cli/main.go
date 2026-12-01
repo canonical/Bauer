@@ -100,6 +100,9 @@ func main() {
 		if url := result.FinalizationInfo.PullRequest.URL; url != "" {
 			fmt.Printf("Pull request: %s\n", url)
 		}
+		if url := result.FinalizationInfo.DemoURL; url != "" {
+			fmt.Printf("Demo: %s\n", url)
+		}
 		for _, w := range result.Warnings {
 			fmt.Printf("Warning: %s\n", w)
 		}

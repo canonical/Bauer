@@ -1,0 +1,6 @@
+- Open the [DEMO](__DEMO_URL__/)
+- Alternatively, check out this feature branch
+- Run the site using the command `dotrun`
+- View the site locally in your web browser at: http://0.0.0.0:8002/
+- Run through the following [QA steps](https://discourse.canonical.com/t/qa-steps/152)
+__ADDITIONAL_STEPS__

@@ -1,6 +1,12 @@
 package github
 
-import "testing"
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func TestParseOpenPullRequest(t *testing.T) {
 	t.Run("none open", func(t *testing.T) {
@@ -23,6 +29,87 @@ func TestParseOpenPullRequest(t *testing.T) {
 	t.Run("invalid output is an error, not 'no PR'", func(t *testing.T) {
 		if _, err := parseOpenPullRequest([]byte(`not json`)); err == nil {
 			t.Error("expected an error for malformed output")
+		}
+	})
+}
+
+func TestPullRequestNumber(t *testing.T) {
+	valid := map[string]int{
+		"https://github.com/canonical/canonical.com/pull/3153":  3153,
+		"https://github.com/canonical/canonical.com/pull/3153/": 3153,
+		"  https://github.com/o/r/pull/7\n":                     7,
+	}
+	for in, want := range valid {
+		if got, err := PullRequestNumber(in); err != nil || got != want {
+			t.Errorf("PullRequestNumber(%q) = %d, %v; want %d", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "https://github.com/o/r/pull/", "https://github.com/o/r/pull/abc", "https://github.com/o/r/pull/0"} {
+		if _, err := PullRequestNumber(in); err == nil {
+			t.Errorf("PullRequestNumber(%q) should fail", in)
+		}
+	}
+}
+
+// fakeGh puts a stand-in "gh" first on PATH. It records its arguments and stdin
+// in the returned directory and exits with the given code after printing output.
+func fakeGh(t *testing.T, exitCode int, output string) (dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$@\" > \"" + dir + "/args\"\n" +
+		"cat > \"" + dir + "/stdin\"\n" +
+		"printf '%s' '" + output + "'\n" +
+		"exit " + string(rune('0'+exitCode)) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("APP_GITHUB_TOKEN", "test-token")
+	return dir
+}
+
+func TestUpdatePRBody_UsesRESTAPIWithBodyOnStdin(t *testing.T) {
+	dir := fakeGh(t, 0, "{}")
+	body := "## QA\n\n- Open the [DEMO](https://canonical-com-3157.demos.haus/)\n- \"quoted\" `code` \u00e9 \\ backslash\n"
+
+	if err := UpdatePRBody("canonical", "canonical.com", 3157, body); err != nil {
+		t.Fatalf("UpdatePRBody: %v", err)
+	}
+
+	argsRaw, _ := os.ReadFile(filepath.Join(dir, "args"))
+	args := strings.Fields(string(argsRaw))
+	want := []string{"api", "--method", "PATCH", "repos/canonical/canonical.com/pulls/3157", "--input", "-"}
+	if strings.Join(args, " ") != strings.Join(want, " ") {
+		t.Errorf("gh args = %v, want %v", args, want)
+	}
+	for _, a := range args {
+		if a == "edit" || a == "pr" {
+			t.Errorf("must not use `gh pr edit` (needs read:org): %v", args)
+		}
+	}
+
+	stdin, _ := os.ReadFile(filepath.Join(dir, "stdin"))
+	var got map[string]string
+	if err := json.Unmarshal(stdin, &got); err != nil {
+		t.Fatalf("stdin is not JSON: %v\n%s", err, stdin)
+	}
+	if got["body"] != body || len(got) != 1 {
+		t.Errorf("body did not round-trip:\n got: %q\nwant: %q", got["body"], body)
+	}
+}
+
+func TestUpdatePRBody_Errors(t *testing.T) {
+	t.Run("gh failure is reported with its output", func(t *testing.T) {
+		fakeGh(t, 1, "HTTP 403: forbidden")
+		err := UpdatePRBody("o", "r", 5, "body")
+		if err == nil || !strings.Contains(err.Error(), "#5") || !strings.Contains(err.Error(), "forbidden") {
+			t.Errorf("err = %v", err)
+		}
+	})
+	t.Run("invalid number is rejected before calling gh", func(t *testing.T) {
+		if err := UpdatePRBody("o", "r", 0, "body"); err == nil {
+			t.Error("expected an error")
 		}
 	})
 }

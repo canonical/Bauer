@@ -37,7 +37,8 @@ Rules:
 - A final "Not applied" bullet list for every suggestion you could not apply, each with the reason. Omit it if everything was applied.
 
 ## QA
-- Short, concrete steps a reviewer can follow to verify the change, for example which page to open and which text to look for.
+- Only the steps specific to this change: each names the exact page to open and the text to look for. Generic setup steps (opening the demo, running the site locally, the standard QA guide) are added for you, so do not repeat them.
+- A demo site is created for the pull request after you finish. To point at a page on it, write the placeholder {{demo}} followed by the page's site path, for example {{demo}}/solutions/open-source-security. Derive the path from the template file you edited. Never write a full URL and never invent a host.
 `
 
 // ChatClient is the subset of the OpenRouter client the agent needs.
