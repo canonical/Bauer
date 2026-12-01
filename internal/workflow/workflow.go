@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -10,11 +11,17 @@ import (
 	"strings"
 	"time"
 
+	"bauer/internal/agent"
 	"bauer/internal/config"
+	"bauer/internal/gdocs"
 	"bauer/internal/github"
+	"bauer/internal/openrouter"
 	"bauer/internal/orchestrator"
 	"bauer/internal/prompt"
 )
+
+// agentTimeout bounds how long the model may spend applying suggestions.
+const agentTimeout = 20 * time.Minute
 
 // WorkflowInput represents the input for a complete workflow execution
 type WorkflowInput struct {
@@ -31,6 +38,11 @@ type WorkflowInput struct {
 	PageRefresh     bool
 	OutputDir       string
 	ParseOnly       bool // Parse document to JSON only.
+
+	// OpenRouter configuration. The token is required unless ParseOnly is set;
+	// the model defaults to openrouter.DefaultModel when empty.
+	OpenRouterToken string
+	OpenRouterModel string
 
 	// Local repository path
 	LocalRepoPath string
@@ -55,15 +67,22 @@ type WorkflowOutput struct {
 		TotalSuggestions   int           `json:"total_suggestions"`
 	} `json:"bauer_result"`
 
+	// Model run
+	ModelInfo struct {
+		Model            string
+		Turns            int
+		ToolCalls        int
+		PromptTokens     int
+		CompletionTokens int
+		CostUSD          float64
+		Summary          string
+	} `json:"model_info"`
+
 	// GitHub Finalization
 	FinalizationInfo struct {
 		CommitMessage string
 		BranchPushed  bool
-		Issue         struct {
-			URL   string
-			Title string
-		}
-		PullRequest struct {
+		PullRequest   struct {
 			URL    string
 			Number int
 			Title  string
@@ -83,8 +102,10 @@ type WorkflowOutput struct {
 }
 
 // ExecuteWorkflow orchestrates a parse-first flow:
-// 1. Parse Google Doc and write bauer-parse-result.json
-// 2. If ParseOnly is false, push the JSON to a branch and create a Copilot issue
+//  1. Parse Google Doc and write bauer-parse-result.json
+//  2. If ParseOnly is false, clone the target repository, let an OpenRouter
+//     model apply the suggestions directly to the checkout, then commit, push
+//     and open a pull request.
 func ExecuteWorkflow(ctx context.Context, input WorkflowInput, orch orchestrator.Orchestrator) (*WorkflowOutput, error) {
 	output := &WorkflowOutput{
 		Status:    "pending",
@@ -94,6 +115,10 @@ func ExecuteWorkflow(ctx context.Context, input WorkflowInput, orch orchestrator
 	}
 
 	logger := slog.Default()
+
+	if !input.ParseOnly && input.OpenRouterToken == "" {
+		return output.fail(errors.New("OpenRouter token is not configured"), "model provider not configured")
+	}
 
 	logger.Info("workflow: parse phase")
 
@@ -181,6 +206,18 @@ func ExecuteWorkflow(ctx context.Context, input WorkflowInput, orch orchestrator
 		return output, nil
 	}
 
+	if bauerResult == nil || bauerResult.ExtractionResult == nil {
+		return output.fail(errors.New("extraction result is unavailable"), "no extraction result to apply")
+	}
+	extraction := bauerResult.ExtractionResult
+	if len(extraction.GroupedSuggestions) == 0 {
+		output.Warnings = append(output.Warnings, "document contains no suggestions; nothing to apply, no pull request created")
+		output.EndTime = time.Now()
+		output.TotalDuration = output.EndTime.Sub(output.StartTime)
+		output.Status = "success"
+		return output, nil
+	}
+
 	repo, err := github.ParseGitHubRepo(input.GitHubRepo)
 	if err != nil {
 		output.Status = "failed"
@@ -210,15 +247,6 @@ func ExecuteWorkflow(ctx context.Context, input WorkflowInput, orch orchestrator
 		return output, err
 	}
 
-	parseFileContent, err := os.ReadFile(outputPath)
-	if err != nil {
-		output.Status = "failed"
-		output.Errors = append(output.Errors, fmt.Sprintf("failed to read parse result for issue: %v", err))
-		output.EndTime = time.Now()
-		output.TotalDuration = output.EndTime.Sub(output.StartTime)
-		return output, err
-	}
-
 	setupInput := github.GitHubSetupInput{
 		GitHubRepo:    input.GitHubRepo,
 		GitHubToken:   token,
@@ -228,7 +256,7 @@ func ExecuteWorkflow(ctx context.Context, input WorkflowInput, orch orchestrator
 	setupOutput, err := github.SetupGitHubPhase(setupInput)
 	if err != nil {
 		output.Status = "failed"
-		output.Errors = append(output.Errors, fmt.Sprintf("failed to prepare branch-backed prompt file: %v", err))
+		output.Errors = append(output.Errors, fmt.Sprintf("failed to prepare repository branch: %v", err))
 		output.EndTime = time.Now()
 		output.TotalDuration = output.EndTime.Sub(output.StartTime)
 		return output, err
@@ -241,141 +269,132 @@ func ExecuteWorkflow(ctx context.Context, input WorkflowInput, orch orchestrator
 	output.RepositoryInfo.DefaultBranch = setupOutput.DefaultBranch
 	output.RepositoryInfo.CurrentBranch = setupOutput.CurrentBranch
 
-	// Derive a safe directory name for the prompt file within the repo.
-	repoPromptDir := filepath.Base(filepath.Clean(input.OutputDir))
-	if repoPromptDir == "." {
-		repoPromptDir = ""
-	}
-	repoPromptPath := filepath.ToSlash(filepath.Join(repoPromptDir, filepath.Base(outputPath)))
+	repoDir := setupOutput.LocalPath
 
-	targetPromptPath := filepath.Join(setupOutput.LocalPath, filepath.FromSlash(repoPromptPath))
-	if err := os.MkdirAll(filepath.Dir(targetPromptPath), 0755); err != nil {
-		output.Status = "failed"
-		output.Errors = append(output.Errors, fmt.Sprintf("failed to create prompt file directory in repo: %v", err))
-		output.EndTime = time.Now()
-		output.TotalDuration = output.EndTime.Sub(output.StartTime)
-		return output, err
-	}
-	if err := os.WriteFile(targetPromptPath, parseFileContent, 0644); err != nil {
-		output.Status = "failed"
-		output.Errors = append(output.Errors, fmt.Sprintf("failed to write prompt file in repo branch: %v", err))
-		output.EndTime = time.Now()
-		output.TotalDuration = output.EndTime.Sub(output.StartTime)
-		return output, err
-	}
-
-	commitMessage := fmt.Sprintf("Add Bauer parse output for doc %s", input.DocID)
-	if err := github.CommitFiles(setupOutput.LocalPath, commitMessage, []string{repoPromptPath}); err != nil {
-		output.Status = "failed"
-		output.Errors = append(output.Errors, fmt.Sprintf("failed to commit branch prompt file: %v", err))
-		output.EndTime = time.Now()
-		output.TotalDuration = output.EndTime.Sub(output.StartTime)
-		return output, err
-	}
-	if err := github.PushBranch(setupOutput.LocalPath, setupOutput.BranchName); err != nil {
-		output.Status = "failed"
-		output.Errors = append(output.Errors, fmt.Sprintf("failed to push branch prompt file: %v", err))
-		output.EndTime = time.Now()
-		output.TotalDuration = output.EndTime.Sub(output.StartTime)
-		return output, err
-	}
-
-	output.FinalizationInfo.CommitMessage = commitMessage
-	output.FinalizationInfo.BranchPushed = true
-	copilotBranchName := deriveCopilotBranchName(setupOutput.BranchName)
-
-	pinnedRef := setupOutput.BranchName
-	if sha, shaErr := github.GetHeadCommitSHA(setupOutput.LocalPath); shaErr == nil && sha != "" {
-		pinnedRef = sha
-	} else if shaErr != nil {
-		output.Warnings = append(output.Warnings, fmt.Sprintf("could not resolve HEAD SHA for pinned prompt link; falling back to branch ref: %v", shaErr))
-	}
-
-	branchBlobURL := fmt.Sprintf("https://github.com/%s/%s/blob/%s/%s", setupOutput.Repo.Owner, setupOutput.Repo.Name, setupOutput.BranchName, repoPromptPath)
-	pinnedBlobURL := fmt.Sprintf("https://github.com/%s/%s/blob/%s/%s", setupOutput.Repo.Owner, setupOutput.Repo.Name, pinnedRef, repoPromptPath)
-	rawURL := fmt.Sprintf("https://raw.githubusercontent.com/%s/%s/%s/%s", setupOutput.Repo.Owner, setupOutput.Repo.Name, pinnedRef, repoPromptPath)
-
-	issueTitle := fmt.Sprintf("@copilot Apply Bauer parse result to %s", repo.Name)
-	issueBody := fmt.Sprintf("@copilot\n\nAutomated parse result from Bauer\n\nGDoc ID: %s", input.DocID)
-	if bauerResult != nil && bauerResult.ExtractionResult != nil {
-		issueBody = prompt.BuildIssueDescription(
-			bauerResult.ExtractionResult,
-			input.PageRefresh,
-		)
-	}
-	issueBody = issueBody + "\n\n## Prompt Source\n\n" +
-		"Use this branch-backed prompt file as the machine-readable input, together with this issue description.\n\n" +
-		fmt.Sprintf("- Branch file: %s\n", branchBlobURL) +
-		fmt.Sprintf("- Pinned file (commit SHA): %s\n", pinnedBlobURL) +
-		fmt.Sprintf("- Raw JSON: %s\n", rawURL) +
-		fmt.Sprintf("\n\n## Copilot PR Branch\n\nThe parse-output branch is `%s` and contains `bauer-parse-result.json`.\nWhen assigned, create the implementation PR from `%s` as the head branch.\nInclude the parse-output branch name in the PR description for clean-up.\n", setupOutput.BranchName, copilotBranchName)
-
-	issueURL, issueWarning, err := createIssueWithFallback(repo.Owner, repo.Name, issueTitle, issueBody)
+	client, err := openrouter.NewClient(openrouter.Config{
+		APIKey: input.OpenRouterToken,
+		Model:  input.OpenRouterModel,
+	})
 	if err != nil {
-		output.Status = "failed"
-		output.Errors = append(output.Errors, fmt.Sprintf("failed to create issue: %v", err))
+		return output.fail(err, "failed to create OpenRouter client")
+	}
+	output.ModelInfo.Model = client.Model()
+
+	logger.Info("workflow: applying suggestions with model",
+		"model", client.Model(),
+		"locations", len(extraction.GroupedSuggestions),
+		"branch", setupOutput.BranchName,
+	)
+	agentResult, err := applySuggestions(ctx, client, repoDir, extraction, input.PageRefresh)
+	if agentResult != nil {
+		output.ModelInfo.Turns = agentResult.Turns
+		output.ModelInfo.ToolCalls = agentResult.ToolCalls
+		output.ModelInfo.PromptTokens = agentResult.Usage.PromptTokens
+		output.ModelInfo.CompletionTokens = agentResult.Usage.CompletionTokens
+		output.ModelInfo.CostUSD = agentResult.Usage.Cost
+		output.ModelInfo.Summary = agentResult.Summary
+	}
+	if err != nil {
+		// Partial edits are discarded with the clone; nothing has been pushed.
+		return output.fail(err, "model failed to apply suggestions")
+	}
+	logger.Info("workflow: model finished",
+		"turns", agentResult.Turns,
+		"tool_calls", agentResult.ToolCalls,
+		"total_tokens", agentResult.Usage.TotalTokens,
+		"cost_usd", agentResult.Usage.Cost,
+	)
+
+	changes, err := github.GetStatus(repoDir)
+	if err != nil {
+		return output.fail(err, "failed to inspect changes made by the model")
+	}
+	if strings.TrimSpace(changes) == "" {
+		output.Warnings = append(output.Warnings, "the model finished without changing any files; no pull request created")
 		output.EndTime = time.Now()
 		output.TotalDuration = output.EndTime.Sub(output.StartTime)
-		return output, err
-	}
-	if issueWarning != "" {
-		output.Warnings = append(output.Warnings, issueWarning)
+		output.Status = "partial"
+		return output, nil
 	}
 
-	output.FinalizationInfo.Issue.URL = issueURL
-	output.FinalizationInfo.Issue.Title = issueTitle
+	label := suggestionsLabel(extraction, input.DocID)
+	commitMessage := fmt.Sprintf("Apply BAU suggestions for %s", label)
+	prTitle := commitMessage
+	prBody := prompt.AppendModelReport(
+		prompt.BuildPRDescription(extraction, input.PageRefresh),
+		client.Model(),
+		agentResult.Summary,
+	)
+
+	finalized, err := github.FinalizeGitHubPhase(github.GitHubFinalizationInput{
+		LocalRepoPath: repoDir,
+		BranchName:    setupOutput.BranchName,
+		DefaultBranch: setupOutput.DefaultBranch,
+		Owner:         repo.Owner,
+		Repo:          repo.Name,
+		CommitMessage: commitMessage,
+		PRTitle:       prTitle,
+		PRBody:        prBody,
+	})
+	if err != nil {
+		return output.fail(err, "failed to finalize changes")
+	}
+	output.FinalizationInfo.CommitMessage = finalized.CommitMessage
+	output.FinalizationInfo.BranchPushed = finalized.BranchPushed
+	output.Warnings = append(output.Warnings, finalized.Warnings...)
+	if finalized.PullRequest.URL == "" {
+		return output.fail(errors.New(strings.Join(finalized.Errors, "; ")), "failed to create pull request")
+	}
+	output.FinalizationInfo.PullRequest.URL = finalized.PullRequest.URL
+	output.FinalizationInfo.PullRequest.Title = finalized.PullRequest.Title
 
 	output.EndTime = time.Now()
 	output.TotalDuration = output.EndTime.Sub(output.StartTime)
 	output.Status = "success"
 
-	logger.Info("workflow: parse + issue mode complete",
+	logger.Info("workflow: model-applied pull request created",
 		"output_file", output.OutputFile,
-		"issue_url", output.FinalizationInfo.Issue.URL,
+		"pull_request_url", output.FinalizationInfo.PullRequest.URL,
 		"branch", output.RepositoryInfo.BranchName,
 	)
 
 	return output, nil
 }
 
-func createIssueWithFallback(owner, repo, title, body string) (issueURL, warning string, err error) {
-	issueURL, err = github.CreateIssue(owner, repo, github.CreateIssueOptions{
-		Title:     title,
-		Body:      body,
-		Assignees: []string{"copilot"},
-		Labels:    []string{"copilot", "bauer"},
-	})
-	if err == nil {
-		return issueURL, "", nil
+// applySuggestions asks the model to apply the extracted suggestions to the
+// repository checked out at repoDir, editing the files in place.
+func applySuggestions(ctx context.Context, chat agent.ChatClient, repoDir string, extraction *gdocs.ProcessingResult, pageRefresh bool) (*agent.Result, error) {
+	engine, err := prompt.NewEngine(pageRefresh)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize prompt engine: %w", err)
+	}
+	task, err := engine.RenderForResult(extraction)
+	if err != nil {
+		return nil, err
 	}
 
-	// Fallback 1: some repos/orgs cannot resolve/assign the "copilot" login.
-	// Assign to copilot label
-	issueURL, err = github.CreateIssue(owner, repo, github.CreateIssueOptions{
-		Title:  title,
-		Body:   body,
-		Labels: []string{"copilot"},
-	})
-	if err == nil {
-		return issueURL, "could not assign issue to 'copilot' and label set {copilot,bauer}; created issue with 'copilot' label only", nil
-	}
-
-	// Fallback 3: labels may be unavailable in the target repo.
-	issueURL, err = github.CreateIssue(owner, repo, github.CreateIssueOptions{
-		Title: title,
-		Body:  body,
-	})
-	if err == nil {
-		return issueURL, "could not assign issue to 'copilot' and one or more labels were unavailable; created issue without assignee/labels and kept @copilot mention in body", nil
-	}
-
-	return "", "", err
+	ctx, cancel := context.WithTimeout(ctx, agentTimeout)
+	defer cancel()
+	return agent.Run(ctx, agent.Config{Client: chat, RepoDir: repoDir}, task)
 }
 
-func deriveCopilotBranchName(parseOutputBranch string) string {
-	parts := strings.SplitN(parseOutputBranch, "/", 2)
-	if len(parts) == 2 && parts[1] != "" {
-		return "copilot/" + parts[1]
+// suggestionsLabel names what the suggestions are for, preferring the page URL
+// from the document metadata.
+func suggestionsLabel(extraction *gdocs.ProcessingResult, docID string) string {
+	if extraction.Metadata != nil && strings.TrimSpace(extraction.Metadata.SuggestedUrl) != "" {
+		return strings.TrimSpace(extraction.Metadata.SuggestedUrl)
 	}
-	return "copilot/" + strings.TrimPrefix(parseOutputBranch, "/")
+	if strings.TrimSpace(extraction.DocumentTitle) != "" {
+		return strings.TrimSpace(extraction.DocumentTitle)
+	}
+	return docID
+}
+
+// fail records err on the output and returns it wrapped with msg.
+func (o *WorkflowOutput) fail(err error, msg string) (*WorkflowOutput, error) {
+	o.Status = "failed"
+	o.Errors = append(o.Errors, fmt.Sprintf("%s: %v", msg, err))
+	o.EndTime = time.Now()
+	o.TotalDuration = o.EndTime.Sub(o.StartTime)
+	return o, fmt.Errorf("%s: %w", msg, err)
 }

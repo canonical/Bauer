@@ -4,6 +4,7 @@ import (
 	"bauer/internal/config"
 	"bauer/internal/env"
 	"bauer/internal/gdocs"
+	"bauer/internal/openrouter"
 	"flag"
 )
 
@@ -23,6 +24,14 @@ type APIConfig struct {
 	// APIToken is the shared bearer token callers must present to reach the
 	// workflow endpoint. Sourced from the charm config option "api-token".
 	APIToken string
+
+	// OpenRouterToken is the API key used to have a model apply suggestions.
+	// Sourced from the charm secret option "openrouter-token".
+	OpenRouterToken string
+
+	// OpenRouterModel is the OpenRouter model ID that applies suggestions.
+	// Sourced from the charm config option "openrouter-model".
+	OpenRouterModel string
 }
 
 func LoadConfig() (*APIConfig, error) {
@@ -40,6 +49,8 @@ func LoadConfig() (*APIConfig, error) {
 
 	// Secret-typed charm config options are exposed with a "_VALUE" suffix.
 	apiToken := env.GetGoEnv("API_TOKEN_VALUE")
+	openRouterToken := openrouter.TokenFromEnv()
+	openRouterModel := openrouter.ModelFromEnv()
 
 	if *configFile != "" {
 		cfg, err := config.LoadFromJSONFile(*configFile)
@@ -51,6 +62,8 @@ func LoadConfig() (*APIConfig, error) {
 			BaseOutputDir:   cfg.OutputDir,
 			TargetRepo:      cfg.TargetRepo,
 			APIToken:        apiToken,
+			OpenRouterToken: openRouterToken,
+			OpenRouterModel: openRouterModel,
 		}, nil
 	}
 
@@ -59,6 +72,8 @@ func LoadConfig() (*APIConfig, error) {
 		BaseOutputDir:   *baseOutputDir,
 		TargetRepo:      *targetRepo,
 		APIToken:        apiToken,
+		OpenRouterToken: openRouterToken,
+		OpenRouterModel: openRouterModel,
 	}
 
 	if err := cfg.Validate(); err != nil {

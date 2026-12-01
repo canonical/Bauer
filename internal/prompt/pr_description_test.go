@@ -1,6 +1,7 @@
 package prompt
 
 import (
+	"strings"
 	"testing"
 
 	"bauer/internal/gdocs"
@@ -27,7 +28,7 @@ func TestBuildPRDescription_IncludesTemplateReferences(t *testing.T) {
 	body := BuildPRDescription(result, false)
 
 	expected := []string{
-		"@copilot",
+		"Apply BAU Suggestions",
 		"internal/prompt/templates/copy-docs-instructions.md",
 		"internal/prompt/templates/vanilla-patterns.md",
 		"Grouped locations: 2",
@@ -38,6 +39,30 @@ func TestBuildPRDescription_IncludesTemplateReferences(t *testing.T) {
 		if !contains(body, e) {
 			t.Fatalf("expected PR description to contain %q", e)
 		}
+	}
+
+	// The model applies the changes itself; mentioning @copilot would summon the
+	// Copilot coding agent onto the PR.
+	if contains(body, "@copilot") {
+		t.Fatal("PR description must not mention @copilot")
+	}
+}
+
+func TestAppendModelReport(t *testing.T) {
+	body := AppendModelReport("# Title", "vendor/model", "  Changed **a.html**.  ")
+	for _, e := range []string{"# Title", "## Model Report", "Model: `vendor/model`", "Changed **a.html**."} {
+		if !contains(body, e) {
+			t.Errorf("expected %q in %q", e, body)
+		}
+	}
+
+	if got := AppendModelReport("# Title", "", ""); !contains(got, "did not provide a report") {
+		t.Errorf("empty report should be called out, got %q", got)
+	}
+
+	long := AppendModelReport("# Title", "m", strings.Repeat("x", maxModelReportChars*2))
+	if len(long) > maxModelReportChars+200 || !contains(long, "Report truncated") {
+		t.Errorf("long report was not truncated (len=%d)", len(long))
 	}
 }
 

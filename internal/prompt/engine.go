@@ -88,6 +88,33 @@ func (e *Engine) RenderPrompt(data PromptData) (string, error) {
 	return buf.String(), nil
 }
 
+// RenderForResult renders the complete prompt (instructions, patterns reference
+// and all location-grouped suggestions) for an extraction result.
+func (e *Engine) RenderForResult(result *gdocs.ProcessingResult) (string, error) {
+	// Extract suggested URL from metadata
+	suggestedURL := ""
+	if result.Metadata != nil {
+		suggestedURL = result.Metadata.SuggestedUrl
+	}
+
+	// Marshal all location groups to JSON
+	suggestionsJSON, err := json.MarshalIndent(result.GroupedSuggestions, "", "  ")
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal suggestions to JSON: %w", err)
+	}
+
+	content, err := e.RenderPrompt(PromptData{
+		DocumentTitle:   result.DocumentTitle,
+		SuggestedURL:    suggestedURL,
+		LocationCount:   len(result.GroupedSuggestions),
+		SuggestionsJSON: string(suggestionsJSON),
+	})
+	if err != nil {
+		return "", fmt.Errorf("failed to render prompt: %w", err)
+	}
+	return content, nil
+}
+
 // GeneratePrompt renders the prompt for all suggestions and saves it to a file
 func (e *Engine) GeneratePrompt(
 	result *gdocs.ProcessingResult,
@@ -98,30 +125,9 @@ func (e *Engine) GeneratePrompt(
 		return PromptResult{}, fmt.Errorf("failed to create output directory: %w", err)
 	}
 
-	// Extract suggested URL from metadata
-	suggestedURL := ""
-	if result.Metadata != nil {
-		suggestedURL = result.Metadata.SuggestedUrl
-	}
-
-	// Marshal all location groups to JSON
-	suggestionsJSON, err := json.MarshalIndent(result.GroupedSuggestions, "", "  ")
+	content, err := e.RenderForResult(result)
 	if err != nil {
-		return PromptResult{}, fmt.Errorf("failed to marshal suggestions to JSON: %w", err)
-	}
-
-	// Build prompt data
-	data := PromptData{
-		DocumentTitle:   result.DocumentTitle,
-		SuggestedURL:    suggestedURL,
-		LocationCount:   len(result.GroupedSuggestions),
-		SuggestionsJSON: string(suggestionsJSON),
-	}
-
-	// Render the prompt
-	content, err := e.RenderPrompt(data)
-	if err != nil {
-		return PromptResult{}, fmt.Errorf("failed to render prompt: %w", err)
+		return PromptResult{}, err
 	}
 
 	// Write to file

@@ -12,10 +12,10 @@ import (
 var prDescriptionTemplate string
 
 // BuildPRDescription renders a PR description that references the prompt templates
-// and summarizes extracted suggestions for Copilot execution.
+// and summarizes the extracted suggestions that were applied.
 func BuildPRDescription(result *gdocs.ProcessingResult, usePageRefresh bool) string {
 	if result == nil {
-		return "# @copilot Apply BAU Suggestions\n\nNo extraction result was available."
+		return "# Apply BAU Suggestions\n\nNo extraction result was available."
 	}
 
 	instructionsTemplatePath := "internal/prompt/templates/copy-docs-instructions.md"
@@ -57,58 +57,29 @@ func BuildPRDescription(result *gdocs.ProcessingResult, usePageRefresh bool) str
 	return body
 }
 
-// BuildIssueDescription renders an issue description for Copilot.
-// The full parse JSON is linked in the "Prompt Source" section appended by the workflow.
-func BuildIssueDescription(result *gdocs.ProcessingResult, usePageRefresh bool) string {
-	body := BuildPRDescription(result, usePageRefresh)
+// maxModelReportChars keeps the PR body well under GitHub's 65,536 character limit.
+const maxModelReportChars = 20000
+
+// AppendModelReport adds the model's own report of what it changed, and which
+// suggestions it could not apply, to a PR description.
+func AppendModelReport(body, model, report string) string {
+	report = strings.TrimSpace(report)
+	if report == "" {
+		report = "_The model did not provide a report._"
+	}
+	if len(report) > maxModelReportChars {
+		report = report[:maxModelReportChars] + "\n\n_Report truncated._"
+	}
 
 	var b strings.Builder
 	b.WriteString(body)
-	b.WriteString("\n\n## Parsed Output (Machine Readable)\n\n")
-	b.WriteString("The full parse JSON is available via the branch-backed prompt file links in the \"Prompt Source\" section below.\n")
-
+	b.WriteString("\n\n## Model Report\n\n")
+	if model != "" {
+		fmt.Fprintf(&b, "Model: `%s`\n\n", model)
+	}
+	b.WriteString(report)
+	b.WriteString("\n")
 	return b.String()
-}
-
-// BuildIssueJSONComments splits parse JSON into comment-safe parts.
-func BuildIssueJSONComments(parseResultJSON string) []string {
-	const maxJSONPerComment = 45000
-	if parseResultJSON == "" {
-		return []string{}
-	}
-
-	parts := splitByLimit(parseResultJSON, maxJSONPerComment)
-	comments := make([]string, 0, len(parts))
-	for i, part := range parts {
-		comments = append(comments,
-			fmt.Sprintf("### Parsed Output Part %d/%d\n\n```json\n%s\n```", i+1, len(parts), part),
-		)
-	}
-
-	return comments
-}
-
-func splitByLimit(s string, max int) []string {
-	if len(s) <= max {
-		return []string{s}
-	}
-
-	parts := []string{}
-	for len(s) > 0 {
-		if len(s) <= max {
-			parts = append(parts, s)
-			break
-		}
-
-		cut := max
-		if idx := strings.LastIndex(s[:max], "\n"); idx > 0 {
-			cut = idx
-		}
-		parts = append(parts, s[:cut])
-		s = s[cut:]
-	}
-
-	return parts
 }
 
 func summarizeSuggestionTypes(suggestions []gdocs.ActionableSuggestion) (insertCount, deleteCount, replaceCount int) {

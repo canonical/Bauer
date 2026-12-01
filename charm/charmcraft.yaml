@@ -35,6 +35,13 @@ config:
       type: string
       description: GitHub token for authentication
       default: ""
+    openrouter-token:
+      type: secret
+      description: OpenRouter API key used by the model that applies document suggestions to the target repository.
+    openrouter-model:
+      type: string
+      description: OpenRouter model ID that applies document suggestions. Must support tool calling.
+      default: "anthropic/claude-sonnet-5.5"
     project-id:
       type: string
       description: Google service account project_id.

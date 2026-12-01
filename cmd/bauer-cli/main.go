@@ -3,6 +3,7 @@ package main
 import (
 	"bauer/internal/gdocs"
 	"bauer/internal/github"
+	"bauer/internal/openrouter"
 	"bauer/internal/orchestrator"
 	"bauer/internal/workflow"
 	"context"
@@ -35,6 +36,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	// The model that applies the suggestions needs an OpenRouter key.
+	if !*parseOnly && openrouter.TokenFromEnv() == "" {
+		fmt.Fprintf(os.Stderr, "ERROR: OPENROUTER_TOKEN is required (unless using --parse-only)\n")
+		os.Exit(1)
+	}
+
 	// Credentials are assembled from environment variables (APP_PROJECT_ID,
 	// APP_PRIVATE_KEY, APP_CLIENT_EMAIL, APP_CLIENT_ID).
 	credentialsJSON, err := gdocs.CredentialsFromEnv()
@@ -61,6 +68,8 @@ func main() {
 	workflowInput := workflow.WorkflowInput{
 		GitHubRepo:      *githubRepo,
 		GitHubToken:     ghToken,
+		OpenRouterToken: openrouter.TokenFromEnv(),
+		OpenRouterModel: openrouter.ModelFromEnv(),
 		BranchPrefix:    *branchPrefix,
 		DocID:           *docID,
 		CredentialsJSON: credentialsJSON,
@@ -86,6 +95,13 @@ func main() {
 		fmt.Printf("Status: %s\n", result.Status)
 		fmt.Printf("Output file: %s\n", result.OutputFile)
 		fmt.Printf("Branch: %s\n", result.RepositoryInfo.BranchName)
-		fmt.Printf("Issue: %s\n", result.FinalizationInfo.Issue.URL)
+		fmt.Printf("Model: %s (%d turns, %d tool calls, $%.4f)\n",
+			result.ModelInfo.Model, result.ModelInfo.Turns, result.ModelInfo.ToolCalls, result.ModelInfo.CostUSD)
+		if url := result.FinalizationInfo.PullRequest.URL; url != "" {
+			fmt.Printf("Pull request: %s\n", url)
+		}
+		for _, w := range result.Warnings {
+			fmt.Printf("Warning: %s\n", w)
+		}
 	}
 }

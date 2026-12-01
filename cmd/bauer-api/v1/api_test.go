@@ -106,3 +106,25 @@ func TestPost(t *testing.T) {
 		t.Errorf("response error = %q, want empty", resp.Error)
 	}
 }
+
+// TestPost_RequiresOpenRouterToken verifies that a full run (not parse-only) is
+// rejected up front when no model provider is configured, before any work starts.
+func TestPost_RequiresOpenRouterToken(t *testing.T) {
+	body := []byte(`{"doc_id":"doc-123","github_repo":"canonical/canonical.com"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+
+	rc := newRouteConfig(&mockOrchestrator{}, t.TempDir())
+	WorkflowPost(rc)(rec, withRequestID(req, "test-request-id"))
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusInternalServerError, rec.Body.String())
+	}
+	var resp types.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if resp.Error != "model provider not configured" {
+		t.Errorf("error = %q", resp.Error)
+	}
+}
