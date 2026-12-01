@@ -7,38 +7,31 @@ import (
 	"bauer/internal/gdocs"
 )
 
-func TestBuildPRDescription_IncludesTemplateReferences(t *testing.T) {
+func TestBuildPRDescription_DocumentSummary(t *testing.T) {
 	result := &gdocs.ProcessingResult{
 		DocumentTitle: "Copy of example.com/page",
 		DocumentID:    "doc-123",
-		Metadata: &gdocs.MetadataTable{
-			SuggestedUrl: "example.com/page",
-		},
-		GroupedSuggestions: []gdocs.LocationGroupedSuggestions{
-			{},
-			{},
-		},
-		ActionableSuggestions: []gdocs.ActionableSuggestion{
-			{Change: gdocs.SuggestionChange{Type: "insert"}},
-			{Change: gdocs.SuggestionChange{Type: "delete"}},
-			{Change: gdocs.SuggestionChange{Type: "replace"}},
-		},
+		TabID:         "t.1",
+		Metadata:      &gdocs.MetadataTable{SuggestedUrl: "example.com/page"},
 	}
 
 	body := BuildPRDescription(result, false)
 
 	expected := []string{
-		"Apply BAU Suggestions",
-		"internal/prompt/templates/copy-docs-instructions.md",
-		"internal/prompt/templates/vanilla-patterns.md",
-		"Grouped locations: 2",
-		"Atomic actionable suggestions: 3",
+		"# Apply BAU Suggestions",
+		"## Source Document",
+		"Copy of example.com/page",
+		"https://docs.google.com/document/d/doc-123/edit?tab=t.1",
+		"Suggested URL: example.com/page",
+		"Mode: copy-docs",
 	}
-
 	for _, e := range expected {
 		if !contains(body, e) {
-			t.Fatalf("expected PR description to contain %q", e)
+			t.Errorf("expected PR description to contain %q, got:\n%s", e, body)
 		}
+	}
+	if contains(body, "{{") {
+		t.Errorf("unreplaced template placeholder in:\n%s", body)
 	}
 
 	// The model applies the changes itself; mentioning @copilot would summon the
@@ -48,32 +41,78 @@ func TestBuildPRDescription_IncludesTemplateReferences(t *testing.T) {
 	}
 }
 
-func TestAppendModelReport(t *testing.T) {
-	body := AppendModelReport("# Title", "vendor/model", "  Changed **a.html**.  ")
-	for _, e := range []string{"# Title", "## Model Report", "Model: `vendor/model`", "Changed **a.html**."} {
-		if !contains(body, e) {
-			t.Errorf("expected %q in %q", e, body)
-		}
-	}
-
-	if got := AppendModelReport("# Title", "", ""); !contains(got, "did not provide a report") {
-		t.Errorf("empty report should be called out, got %q", got)
-	}
-
-	long := AppendModelReport("# Title", "m", strings.Repeat("x", maxModelReportChars*2))
-	if len(long) > maxModelReportChars+200 || !contains(long, "Report truncated") {
-		t.Errorf("long report was not truncated (len=%d)", len(long))
+func TestBuildPRDescription_PageRefreshMode(t *testing.T) {
+	body := BuildPRDescription(&gdocs.ProcessingResult{DocumentTitle: "Doc", DocumentID: "doc-abc"}, true)
+	if !contains(body, "Mode: page-refresh") {
+		t.Fatalf("expected page-refresh mode in PR description:\n%s", body)
 	}
 }
 
-func TestBuildPRDescription_PageRefreshTemplateReference(t *testing.T) {
-	result := &gdocs.ProcessingResult{
-		DocumentTitle: "Doc",
-		DocumentID:    "doc-abc",
+func TestBuildPRDescription_NilResult(t *testing.T) {
+	if body := BuildPRDescription(nil, false); !contains(body, "No extraction result") {
+		t.Errorf("got %q", body)
 	}
+}
 
-	body := BuildPRDescription(result, true)
-	if !contains(body, "internal/prompt/templates/page-refresh-instructions.md") {
-		t.Fatalf("expected page refresh template reference in PR description")
-	}
+func TestAppendModelReport(t *testing.T) {
+	const base = "# Title\n\n## Source Document\n\n- Title: Doc"
+
+	t.Run("structured report fills Done and QA", func(t *testing.T) {
+		report := "## Done\n- Changed **a.html** heading.\n\n## QA\n- Open /page and check the heading."
+		got := AppendModelReport(base, "vendor/model", report)
+
+		want := base + "\n\n## Done\n\n- Changed **a.html** heading.\n\n_Applied by `vendor/model`._\n\n## QA\n\n- Open /page and check the heading.\n"
+		if got != want {
+			t.Errorf("got:\n%s\nwant:\n%s", got, want)
+		}
+		if contains(got, "Model Report") {
+			t.Error("the trailing Model Report section must be gone")
+		}
+	})
+
+	t.Run("document summary comes first and sections keep their order", func(t *testing.T) {
+		got := AppendModelReport(base, "m", "## Done\n- x\n## QA\n- y")
+		src, done, qa := strings.Index(got, "## Source Document"), strings.Index(got, "## Done"), strings.Index(got, "## QA")
+		if !(src >= 0 && src < done && done < qa) {
+			t.Errorf("unexpected section order (source=%d done=%d qa=%d):\n%s", src, done, qa, got)
+		}
+	})
+
+	t.Run("heading variants are accepted", func(t *testing.T) {
+		got := AppendModelReport(base, "", "### done\n- x\n### QA\n- y")
+		if !contains(got, "## Done\n\n- x\n\n## QA\n\n- y") {
+			t.Errorf("got:\n%s", got)
+		}
+	})
+
+	t.Run("free text without headings is kept under Done with default QA", func(t *testing.T) {
+		got := AppendModelReport(base, "", "Updated the hero heading.")
+		if !contains(got, "## Done\n\nUpdated the hero heading.") {
+			t.Errorf("free text lost:\n%s", got)
+		}
+		if !contains(got, "## QA\n\n"+defaultQASteps) {
+			t.Errorf("expected default QA steps:\n%s", got)
+		}
+	})
+
+	t.Run("unknown headings stay in Done", func(t *testing.T) {
+		got := AppendModelReport(base, "", "## Done\n- x\n\n## Notes\n- keep me\n\n## QA\n- y")
+		if !contains(got, "- keep me") || strings.Index(got, "- keep me") > strings.Index(got, "## QA") {
+			t.Errorf("unknown section was dropped or misplaced:\n%s", got)
+		}
+	})
+
+	t.Run("empty report is called out", func(t *testing.T) {
+		got := AppendModelReport(base, "", "")
+		if !contains(got, "did not provide a summary") || !contains(got, defaultQASteps) {
+			t.Errorf("got:\n%s", got)
+		}
+	})
+
+	t.Run("long sections are truncated", func(t *testing.T) {
+		got := AppendModelReport(base, "m", "## Done\n"+strings.Repeat("x", maxModelReportChars*2)+"\n## QA\n"+strings.Repeat("y", maxModelReportChars*2))
+		if len(got) > 2*maxModelReportChars+500 || strings.Count(got, "_Truncated._") != 2 {
+			t.Errorf("sections not truncated (len=%d)", len(got))
+		}
+	})
 }

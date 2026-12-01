@@ -11,17 +11,14 @@ import (
 //go:embed templates/pr-description.md
 var prDescriptionTemplate string
 
-// BuildPRDescription renders a PR description that references the prompt templates
-// and summarizes the extracted suggestions that were applied.
+// BuildPRDescription renders the document summary that opens a PR description.
 func BuildPRDescription(result *gdocs.ProcessingResult, usePageRefresh bool) string {
 	if result == nil {
 		return "# Apply BAU Suggestions\n\nNo extraction result was available."
 	}
 
-	instructionsTemplatePath := "internal/prompt/templates/copy-docs-instructions.md"
 	mode := "copy-docs"
 	if usePageRefresh {
-		instructionsTemplatePath = "internal/prompt/templates/page-refresh-instructions.md"
 		mode = "page-refresh"
 	}
 
@@ -30,29 +27,11 @@ func BuildPRDescription(result *gdocs.ProcessingResult, usePageRefresh bool) str
 		suggestedURL = result.Metadata.SuggestedUrl
 	}
 
-	tabIDLine := ""
-	if strings.TrimSpace(result.TabID) != "" {
-		tabIDLine = fmt.Sprintf("- Tab ID: %s", result.TabID)
-	}
-
-	documentURL := buildGoogleDocURL(result.DocumentID, result.TabID)
-
-	insertCount, deleteCount, replaceCount := summarizeSuggestionTypes(result.ActionableSuggestions)
-
 	body := prDescriptionTemplate
 	body = replaceVar(body, "DocumentTitle", result.DocumentTitle)
-	body = replaceVar(body, "DocumentID", result.DocumentID)
-	body = replaceVar(body, "DocumentURL", documentURL)
-	body = replaceVar(body, "TabIDLine", tabIDLine)
+	body = replaceVar(body, "DocumentURL", buildGoogleDocURL(result.DocumentID, result.TabID))
 	body = replaceVar(body, "SuggestedURL", suggestedURL)
 	body = replaceVar(body, "Mode", mode)
-	body = replaceVar(body, "InstructionsTemplatePath", instructionsTemplatePath)
-	body = replaceVar(body, "PatternsTemplatePath", "internal/prompt/templates/vanilla-patterns.md")
-	body = replaceVar(body, "LocationCount", fmt.Sprintf("%d", len(result.GroupedSuggestions)))
-	body = replaceVar(body, "SuggestionCount", fmt.Sprintf("%d", len(result.ActionableSuggestions)))
-	body = replaceVar(body, "InsertCount", fmt.Sprintf("%d", insertCount))
-	body = replaceVar(body, "DeleteCount", fmt.Sprintf("%d", deleteCount))
-	body = replaceVar(body, "ReplaceCount", fmt.Sprintf("%d", replaceCount))
 
 	return body
 }
@@ -60,40 +39,61 @@ func BuildPRDescription(result *gdocs.ProcessingResult, usePageRefresh bool) str
 // maxModelReportChars keeps the PR body well under GitHub's 65,536 character limit.
 const maxModelReportChars = 20000
 
-// AppendModelReport adds the model's own report of what it changed, and which
-// suggestions it could not apply, to a PR description.
+const defaultQASteps = "- Compare the diff against each suggestion in the copy doc.\n" +
+	"- Build and run the site locally, then check the changed pages."
+
+// AppendModelReport appends the Done and QA sections to a PR description, using
+// the model's report. The model is asked to write "## Done" and "## QA"
+// sections; anything outside them is kept under Done so nothing it says is lost,
+// and generic QA steps are used if it wrote none.
 func AppendModelReport(body, model, report string) string {
-	report = strings.TrimSpace(report)
-	if report == "" {
-		report = "_The model did not provide a report._"
+	done, qa := splitReport(report)
+	if done == "" {
+		done = "_The model did not provide a summary of its changes._"
 	}
-	if len(report) > maxModelReportChars {
-		report = report[:maxModelReportChars] + "\n\n_Report truncated._"
+	if qa == "" {
+		qa = defaultQASteps
+	}
+	if len(done) > maxModelReportChars {
+		done = done[:maxModelReportChars] + "\n\n_Truncated._"
+	}
+	if len(qa) > maxModelReportChars {
+		qa = qa[:maxModelReportChars] + "\n\n_Truncated._"
+	}
+	if model != "" {
+		done += fmt.Sprintf("\n\n_Applied by `%s`._", model)
 	}
 
 	var b strings.Builder
-	b.WriteString(body)
-	b.WriteString("\n\n## Model Report\n\n")
-	if model != "" {
-		fmt.Fprintf(&b, "Model: `%s`\n\n", model)
-	}
-	b.WriteString(report)
+	b.WriteString(strings.TrimRight(body, "\n"))
+	b.WriteString("\n\n## Done\n\n")
+	b.WriteString(done)
+	b.WriteString("\n\n## QA\n\n")
+	b.WriteString(qa)
 	b.WriteString("\n")
 	return b.String()
 }
 
-func summarizeSuggestionTypes(suggestions []gdocs.ActionableSuggestion) (insertCount, deleteCount, replaceCount int) {
-	for _, s := range suggestions {
-		switch s.Change.Type {
-		case "insert":
-			insertCount++
-		case "delete":
-			deleteCount++
-		case "replace":
-			replaceCount++
+// splitReport separates a model report into its Done and QA sections. Text
+// before the first heading and under any other heading is treated as Done.
+func splitReport(report string) (done, qa string) {
+	var doneLines, qaLines []string
+	current := &doneLines
+	for _, line := range strings.Split(strings.TrimSpace(report), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			switch strings.ToLower(strings.TrimSpace(strings.TrimLeft(trimmed, "#"))) {
+			case "done":
+				current = &doneLines
+				continue
+			case "qa":
+				current = &qaLines
+				continue
+			}
 		}
+		*current = append(*current, line)
 	}
-	return insertCount, deleteCount, replaceCount
+	return strings.TrimSpace(strings.Join(doneLines, "\n")), strings.TrimSpace(strings.Join(qaLines, "\n"))
 }
 
 func buildGoogleDocURL(documentID, tabID string) string {
