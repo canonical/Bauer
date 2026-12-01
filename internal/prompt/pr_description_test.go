@@ -54,6 +54,24 @@ func TestBuildPRDescription_NilResult(t *testing.T) {
 	}
 }
 
+func TestAddJiraTicket(t *testing.T) {
+	const url = "https://warthogs.atlassian.net/browse/WD-1"
+
+	got := AddJiraTicket("# T\n\n## Source Document\n\n- Title: Doc", url)
+	if want := "# T\n\n## Source Document\n\n- Jira ticket: " + url + "\n- Title: Doc"; got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+
+	if got := AddJiraTicket("# T\n", url); got != "# T\n\n- Jira ticket: "+url+"\n" {
+		t.Errorf("without a Source Document section, got %q", got)
+	}
+
+	const body = "# T\n\n## Source Document\n\n- Title: Doc"
+	if got := AddJiraTicket(body, "  "); got != body {
+		t.Errorf("an empty URL must leave the body unchanged, got %q", got)
+	}
+}
+
 func TestAppendModelReport(t *testing.T) {
 	const base = "# Title\n\n## Source Document\n\n- Title: Doc"
 

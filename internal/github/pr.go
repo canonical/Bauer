@@ -104,6 +104,18 @@ func CreatePR(owner, repo string, opts CreatePROptions) (string, error) {
 	return prURL, nil
 }
 
+// AddPRAssignees assigns users to an existing pull request, identified by its URL.
+func AddPRAssignees(prURL string, assignees []string) error {
+	if len(assignees) == 0 {
+		return nil
+	}
+	cmd := ghCommand("pr", "edit", prURL, "--add-assignee", strings.Join(assignees, ","))
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to assign %s: %w, output: %s", strings.Join(assignees, ","), err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
 // GetPRURL constructs a PR URL from repo and PR number
 func GetPRURL(owner, repo, prNumber string) string {
 	return fmt.Sprintf("https://github.com/%s/%s/pull/%s", owner, repo, prNumber)

@@ -151,6 +151,52 @@ func TestJobTracker(t *testing.T) {
 	}
 }
 
+// TestPost_JiraFields verifies the Jira fields are accepted, and that a
+// jira_url that is not an http(s) URL is rejected before any work starts.
+func TestPost_JiraFields(t *testing.T) {
+	post := func(t *testing.T, body string) (*httptest.ResponseRecorder, *countingOrchestrator) {
+		t.Helper()
+		orch := &countingOrchestrator{}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1", bytes.NewReader([]byte(body)))
+		WorkflowPost(newRouteConfig(orch, t.TempDir()))(rec, withRequestID(req, "test-request-id"))
+		return rec, orch
+	}
+
+	t.Run("invalid jira_url", func(t *testing.T) {
+		rec, orch := post(t, `{"doc_id":"d","github_repo":"o/r","parse_only":true,"jira_url":"not a url\n- injected"}`)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400 (body: %s)", rec.Code, rec.Body.String())
+		}
+		if orch.calls != 0 {
+			t.Error("the workflow must not start for an invalid jira_url")
+		}
+	})
+
+	t.Run("fields accepted", func(t *testing.T) {
+		rec, orch := post(t, `{"doc_id":"d","github_repo":"o/r","parse_only":true,"jira_url":"https://warthogs.atlassian.net/browse/WD-1","assignee_email":"jane@canonical.com"}`)
+		if rec.Code == http.StatusBadRequest {
+			t.Fatalf("unexpected 400 (body: %s)", rec.Body.String())
+		}
+		if orch.calls != 1 {
+			t.Errorf("orchestrator calls = %d, want 1", orch.calls)
+		}
+	})
+}
+
+func TestValidateJiraURL(t *testing.T) {
+	for _, ok := range []string{"", "  ", "https://warthogs.atlassian.net/browse/WD-1", "http://jira.local/browse/X-2"} {
+		if _, err := validateJiraURL(ok); err != nil {
+			t.Errorf("validateJiraURL(%q) = %v, want nil", ok, err)
+		}
+	}
+	for _, bad := range []string{"WD-1", "javascript:alert(1)", "ftp://host/x", "https://", "https://host/a b"} {
+		if _, err := validateJiraURL(bad); err == nil {
+			t.Errorf("validateJiraURL(%q) should fail", bad)
+		}
+	}
+}
+
 // TestPost_RejectsDuplicateInFlightJob verifies that a second request for a job
 // that is already running gets a 409 and never reaches the orchestrator.
 func TestPost_RejectsDuplicateInFlightJob(t *testing.T) {

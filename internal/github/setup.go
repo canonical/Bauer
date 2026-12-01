@@ -110,6 +110,9 @@ type GitHubFinalizationInput struct {
 	PRTitle       string
 	PRBody        string
 	Labels        []string
+	// Assignees are assigned after the PR is created. They are not passed to
+	// PR creation because gh fails the whole creation for a non-assignable user.
+	Assignees []string
 }
 
 // GitHubFinalizationOutput represents the result of GitHub finalization phase
@@ -181,6 +184,11 @@ func FinalizeGitHubPhase(input GitHubFinalizationInput) (*GitHubFinalizationOutp
 			output.PullRequest.URL = prURL
 			output.PullRequest.Title = prOpts.Title
 			logger.Info("github finalize: PR created", "url", prURL)
+
+			if err := AddPRAssignees(prURL, input.Assignees); err != nil {
+				output.Warnings = append(output.Warnings, fmt.Sprintf("pull request created but not assigned: %v", err))
+				logger.Warn("github finalize: failed to assign PR", "error", err)
+			}
 		}
 	}
 

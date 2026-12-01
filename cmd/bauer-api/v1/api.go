@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strings"
 )
 
 // WorkflowPost handles requests to trigger the PR-creation workflow on a target
@@ -43,6 +45,14 @@ func WorkflowPost(rc types.RouteConfig) func(w http.ResponseWriter, r *http.Requ
 		if payload.GitHubRepo == "" {
 			if err := types.BadRequest(fmt.Errorf("github_repo is required")).Render(w, r); err != nil {
 				slog.Error("error writing response", "error", err.Error(), "requestID", requestID)
+			}
+			return
+		}
+
+		jiraURL, err := validateJiraURL(payload.JiraURL)
+		if err != nil {
+			if renderErr := types.BadRequest(err).Render(w, r); renderErr != nil {
+				slog.Error("error writing response", "error", renderErr.Error(), "requestID", requestID)
 			}
 			return
 		}
@@ -86,12 +96,19 @@ func WorkflowPost(rc types.RouteConfig) func(w http.ResponseWriter, r *http.Requ
 			OutputDir:       fmt.Sprintf("%s/%s", rc.APIConfig.BaseOutputDir, requestID),
 			ParseOnly:       payload.ParseOnly,
 			LocalRepoPath:   fmt.Sprintf("/tmp/bauer-workflow-%s", requestID),
+			AssigneeEmail:   strings.TrimSpace(payload.AssigneeEmail),
+			JiraURL:         jiraURL,
+		}
+		if rc.APIConfig.Directory != nil {
+			input.ResolveAssignee = rc.APIConfig.Directory.GitHubUsername
 		}
 
 		slog.Info("workflow request received",
 			"requestID", requestID,
 			"github_repo", payload.GitHubRepo,
 			"doc_id", payload.DocID,
+			"assignee_email", input.AssigneeEmail,
+			"jira_url", input.JiraURL,
 		)
 
 		// Reject a duplicate while the same job is already running. Parse-only
@@ -164,6 +181,20 @@ func WorkflowPost(rc types.RouteConfig) func(w http.ResponseWriter, r *http.Requ
 			slog.Error("error writing response", "error", err.Error(), "requestID", requestID)
 		}
 	}
+}
+
+// validateJiraURL accepts an empty value or an absolute http(s) URL, so free
+// text cannot be injected into the pull request description.
+func validateJiraURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || strings.ContainsAny(raw, " \t\r\n") {
+		return "", fmt.Errorf("jira_url must be an http(s) URL")
+	}
+	return raw, nil
 }
 
 func getWorkflowFromRequest(w http.ResponseWriter, r *http.Request, requestID string) (*models.WorkflowPost, error) {
