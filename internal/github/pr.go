@@ -2,10 +2,12 @@ package github
 
 import (
 	"bauer/internal/env"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os/exec"
+	"strconv"
 	"strings"
 )
 
@@ -121,6 +123,41 @@ func AddPRAssignees(prURL string, assignees []string) error {
 	}
 	if output, err := ghCommand(args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("failed to assign %s: %w, output: %s", strings.Join(assignees, ","), err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+// PullRequestNumber extracts the number from a pull request URL such as
+// https://github.com/owner/repo/pull/123.
+func PullRequestNumber(prURL string) (int, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(prURL), "/")
+	n, err := strconv.Atoi(trimmed[strings.LastIndex(trimmed, "/")+1:])
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("invalid pull request URL: %q", prURL)
+	}
+	return n, nil
+}
+
+// UpdatePRBody replaces the body of an existing pull request.
+//
+// It uses the REST API rather than "gh pr edit": that command runs a GraphQL
+// query which also reads org teams, projects and reviewers, and fails with
+// tokens that only have the "repo" scope.
+func UpdatePRBody(owner, repo string, number int, body string) error {
+	if number <= 0 {
+		return fmt.Errorf("pull request number is required")
+	}
+	payload, err := json.Marshal(map[string]string{"body": body})
+	if err != nil {
+		return fmt.Errorf("failed to encode PR body: %w", err)
+	}
+	cmd := ghCommand("api", "--method", "PATCH",
+		fmt.Sprintf("repos/%s/%s/pulls/%d", owner, repo, number),
+		"--input", "-",
+	)
+	cmd.Stdin = bytes.NewReader(payload)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to update PR #%d body: %w, output: %s", number, err, output)
 	}
 	return nil
 }

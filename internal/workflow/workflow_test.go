@@ -411,3 +411,76 @@ func TestExecuteWorkflow_FailsClosedWhenPullRequestLookupFails(t *testing.T) {
 		t.Error("the repository must not be cloned when the PR check failed")
 	}
 }
+
+func TestAddDemoLink(t *testing.T) {
+	repo := &github.Repository{Owner: "canonical", Name: "canonical.com"}
+	newOutput := func() *WorkflowOutput {
+		o := &WorkflowOutput{}
+		o.FinalizationInfo.PullRequest.URL = "https://github.com/canonical/canonical.com/pull/3153"
+		return o
+	}
+	stubUpdate := func(t *testing.T, fn func(owner, repo string, number int, body string) error) {
+		t.Helper()
+		orig := updatePRBody
+		updatePRBody = fn
+		t.Cleanup(func() { updatePRBody = orig })
+	}
+
+	t.Run("reads the PR number and links the demo and the exact page", func(t *testing.T) {
+		var gotOwner, gotRepo, gotBody string
+		var gotNumber int
+		stubUpdate(t, func(owner, repo string, number int, body string) error {
+			gotOwner, gotRepo, gotNumber, gotBody = owner, repo, number, body
+			return nil
+		})
+
+		out := newOutput()
+		report := "## Done\n- x\n## QA\n- Open {{demo}}/solutions/open-source-security and check the hero."
+		addDemoLink(out, repo, "canonical.com/solutions/open-source-security", "# Summary", "m", report)
+
+		const base = "https://canonical-com-3153.demos.haus"
+		if gotOwner != "canonical" || gotRepo != "canonical.com" || gotNumber != 3153 {
+			t.Errorf("updated %s/%s#%d", gotOwner, gotRepo, gotNumber)
+		}
+		for _, want := range []string{
+			"# Summary",
+			"- Open the [DEMO](" + base + "/)",
+			"- Run the site using the command `dotrun`",
+			"- Open " + base + "/solutions/open-source-security and check the hero.",
+		} {
+			if !strings.Contains(gotBody, want) {
+				t.Errorf("body is missing %q:\n%s", want, gotBody)
+			}
+		}
+		if strings.Contains(gotBody, "{{demo}}") || strings.Contains(gotBody, "__DEMO_URL__") {
+			t.Errorf("placeholder left in body:\n%s", gotBody)
+		}
+		if out.FinalizationInfo.DemoURL != base || out.FinalizationInfo.PullRequest.Number != 3153 || len(out.Warnings) != 0 {
+			t.Errorf("output = %+v, warnings = %v", out.FinalizationInfo, out.Warnings)
+		}
+	})
+
+	t.Run("update failure is a warning, not a failure", func(t *testing.T) {
+		stubUpdate(t, func(string, string, int, string) error { return context.DeadlineExceeded })
+
+		out := newOutput()
+		addDemoLink(out, repo, "canonical.com/a", "# S", "m", "")
+		if out.FinalizationInfo.DemoURL != "" || len(out.Warnings) != 1 || !strings.Contains(out.Warnings[0], "demo link failed") {
+			t.Errorf("output = %+v, warnings = %v", out.FinalizationInfo, out.Warnings)
+		}
+		if out.FinalizationInfo.PullRequest.URL == "" {
+			t.Error("the PR URL must be kept")
+		}
+	})
+
+	t.Run("unparsable PR URL warns and leaves the PR alone", func(t *testing.T) {
+		stubUpdate(t, func(string, string, int, string) error { t.Error("PR body must not be updated"); return nil })
+
+		out := &WorkflowOutput{}
+		out.FinalizationInfo.PullRequest.URL = "not-a-pr-url"
+		addDemoLink(out, repo, "canonical.com/a", "# S", "m", "")
+		if len(out.Warnings) != 1 {
+			t.Errorf("warnings = %v", out.Warnings)
+		}
+	})
+}
