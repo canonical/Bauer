@@ -5,6 +5,7 @@ import (
 	"bauer/cmd/bauer-api/types"
 	"bauer/internal/github"
 	"bauer/internal/workflow"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -124,7 +125,10 @@ func WorkflowPost(rc types.RouteConfig) func(w http.ResponseWriter, r *http.Requ
 			}
 		}()
 
-		out, err := workflow.ExecuteWorkflow(r.Context(), input, rc.Orchestrator)
+		// Detach from the request so a client/ingress timeout doesn't abort the run
+		ctx := context.WithoutCancel(r.Context())
+
+		out, err := workflow.ExecuteWorkflow(ctx, input, rc.Orchestrator)
 		if err != nil {
 			slog.Error("workflow execution failed", "error", err.Error(), "requestID", requestID)
 			resp := &types.WorkflowResponse{
