@@ -6,7 +6,7 @@
 //	go run ./cmd/openrouter-sample -prompt "Explain Go interfaces in one sentence"
 //	go run ./cmd/openrouter-sample -model anthropic/claude-sonnet-4.5 -prompt "hi"
 //
-// The token is read from OPENROUTER_TOKEN (or APP_OPENROUTER_TOKEN), falling
+// The token is read from APP_OPENROUTER_TOKEN_VALUE, falling
 // back to .env.local in the repository root.
 package main
 
@@ -22,6 +22,9 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"bauer/internal/env"
+	"bauer/internal/openrouter"
 )
 
 const (
@@ -61,15 +64,12 @@ func main() {
 	model := flag.String("model", defaultModel, "OpenRouter model ID, e.g. openai/gpt-4o-mini")
 	flag.Parse()
 
-	token := os.Getenv("OPENROUTER_TOKEN")
+	token := openrouter.TokenFromEnv()
 	if token == "" {
-		token = os.Getenv("APP_OPENROUTER_TOKEN")
+		token = loadDotEnvValue(".env.local", env.Prefix+"OPENROUTER_TOKEN_VALUE")
 	}
 	if token == "" {
-		token = loadDotEnvValue(".env.local", "OPENROUTER_TOKEN")
-	}
-	if token == "" {
-		fmt.Fprintln(os.Stderr, "missing OPENROUTER_TOKEN (set it in the environment or .env.local)")
+		fmt.Fprintln(os.Stderr, "missing APP_OPENROUTER_TOKEN_VALUE (set it in the environment or .env.local)")
 		os.Exit(1)
 	}
 

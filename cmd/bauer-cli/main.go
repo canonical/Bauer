@@ -38,7 +38,7 @@ func main() {
 
 	// The model that applies the suggestions needs an OpenRouter key.
 	if !*parseOnly && openrouter.TokenFromEnv() == "" {
-		fmt.Fprintf(os.Stderr, "ERROR: OPENROUTER_TOKEN is required (unless using --parse-only)\n")
+		fmt.Fprintf(os.Stderr, "ERROR: APP_OPENROUTER_TOKEN_VALUE is required (unless using --parse-only)\n")
 		os.Exit(1)
 	}
 
