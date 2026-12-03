@@ -25,7 +25,7 @@ task build
 ```
 `--doc-id` accepts either a bare document ID or a full Google Docs URL (e.g. `https://docs.google.com/document/d/<doc-id>`); the document ID and tab are extracted automatically.
 
-Additionally, you can run it with `--parse-only` without creating an issue.
+Additionally, you can run it with `--parse-only` to only parse the document, without calling a model or opening a pull request.
 
 
 ## Configuration
@@ -46,13 +46,13 @@ The service account credentials are read from environment variables (the same `A
 ## Usage
 
 1.  Build Bauer locally using the Local development steps above (`task build`)
-2. If running with GitHub issue creation (no `--parse-only`), ensure GitHub CLI auth is available
+2. If running without `--parse-only`, ensure GitHub CLI auth and an OpenRouter token are available (see [OpenRouter](#openrouter))
 3. Get document ID from Google Document & share the document with the service account
 4. Run Bauer
 
 ### GitHub CLI authentication
 
-Run these once before using parse-and-issue mode:
+Run these once before using parse-and-PR mode:
 
 ```bash
 gh auth login
@@ -88,19 +88,35 @@ Current execution modes:
 - Does not push branches
 - Does not create issues
 
-2. Parse-and-issue mode (without `--parse-only`)
+2. Parse-and-PR mode (without `--parse-only`)
 - Creates `bauer-output/bauer-parse-result.json`
-- Creates a branch and pushes the parse file into that branch
-- Opens a GitHub issue assigned to Copilot (with fallbacks) and includes branch/pinned/raw links to the prompt file
+- Clones the target repository and creates a branch
+- Sends the instructions and suggestions to an OpenRouter model, which edits the checkout directly through a small set of sandboxed file tools (list, find, search, read, replace, create)
+- Commits the changes, pushes the branch and opens a pull request whose description has the document summary followed by **Done** and **QA** sections
+- The QA section always opens with the standard checklist in [`internal/prompt/templates/pr-qa.md`](internal/prompt/templates/pr-qa.md) (demo link, `dotrun`, local URL, QA guide), followed by the model's change-specific steps. Edit that file to change the checklist
+- Once the PR number is known, rewrites the PR body so the checklist links the PR's demo site, `https://<repo>-<PR number>.demos.haus` (for example `https://canonical-com-3153.demos.haus` for PR 3153 on `canonical.com`), and each change-specific step links the exact page to check, such as `.../solutions/open-source-security`. The page from the document's suggested URL is always included. If updating the PR fails, the PR stays open and a warning is returned
+- Opens no pull request (status `partial`) if the model finishes without changing any file
 
-*GitHub auth is only required when using parse-and-issue mode.
+*GitHub auth and an OpenRouter token are only required when using parse-and-PR mode.
+
+### OpenRouter
+
+The model that applies the suggestions is called through [OpenRouter](https://openrouter.ai). It must support tool calling. The default is a low-cost DeepSeek model because the prompt already spells out every step; set `openrouter-model` / `APP_OPENROUTER_MODEL` to use a different one (for example `anthropic/claude-sonnet-5.5` for harder pages).
+
+| Environment variable                         | Purpose                                                                                       |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `APP_OPENROUTER_TOKEN_VALUE`                 | API key, set from the charm secret option `openrouter-token`                                  |
+| `APP_OPENROUTER_TOKEN` / `OPENROUTER_TOKEN`  | API key for local development (`.env.local` is loaded by `task`)                              |
+| `APP_OPENROUTER_MODEL`                       | Model ID, from the charm option `openrouter-model` (default `deepseek/deepseek-v4.1-flash-1017`)    |
+
+The model can only read and edit files inside the cloned repository (it has no shell, and cannot touch `.git` or `.github`), and each run is limited to 20 minutes. Always review the pull request: the changes are AI-generated. A typical run with the default model costs well under a cent, and the cost is printed by the CLI and logged by the API.
 
 
 ## API usage
 
 The API server exposes a small HTTP surface for triggering the PR-creation workflow and checking health.
 
-Secrets are **never** accepted in request bodies. The Google service account credentials are read from environment variables (see below), and the GitHub token is resolved from the server environment (`GITHUB_TOKEN` / `GH_TOKEN` / `gh auth token`).
+Secrets are **never** accepted in request bodies. The Google service account credentials and the OpenRouter token are read from environment variables (see below), and the GitHub token is resolved from the server environment (`GITHUB_TOKEN` / `GH_TOKEN` / `gh auth token`).
 
 ### Credentials via environment variables
 Copy the `.env` file into `.env.local` and populate the Google API keys:
@@ -110,6 +126,7 @@ APP_PROJECT_ID=your-project
 APP_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n"
 APP_CLIENT_EMAIL=svc@your-project.iam.gserviceaccount.com
 APP_CLIENT_ID=1234567890
+OPENROUTER_TOKEN=your-openrouter-key
 ```
 
 ### Run the API server
@@ -118,15 +135,25 @@ From the repository root:
 
 ```bash
 task build
-task run-server
+task run
 ```
 
-`task run-server` reads the credentials from your environment (exported shell variables and/or the `.env` / `.env.local` files).
+`task run` reads the credentials from your environment (exported shell variables and/or the `.env` / `.env.local` files).
 ```bash
 ./bauer-api
 ```
 
 The server listens on the port set by the `APP_PORT` environment variable (injected by the `go-framework` charm), defaulting to `:8080` when it is not set.
+
+### Idempotency
+
+A job is identified by the target repository plus the Google Doc and tab. Equivalent spellings map to the same job: a bare doc ID or a full Docs URL, any capitalization of the repository, and ignored URL parameters such as `usp=sharing`.
+
+- **Duplicate while running:** a second request for the same job returns `409` and does not start another run. Parse-only requests are never blocked.
+- **PR already open:** if an open pull request for the job exists, the request returns `200` with `"status":"skipped"` and that PR's URL. This is checked before the repository is cloned or the model is called, so repeat triggers are free. If the check itself fails, the request fails rather than risk a duplicate PR.
+- **Merged or closed PRs do not block a re-run.** If the document gets new suggestions after the earlier PR was merged, triggering again opens a new PR.
+- **Branch name:** each job pushes to a fixed branch, `<branch_prefix>/doc-suggestions-<12-char job key>`, so a retry after a partial failure reuses it. A leftover branch is replaced with `--force-with-lease`, which refuses if someone else pushed to it in the meantime. Use the same `branch_prefix` on every call for a job, because the existing-PR check looks the branch up by name.
+- **Limit:** the running-job guard is in memory, so with several API units it only de-duplicates requests that reach the same unit.
 
 ### Endpoints
 
@@ -142,7 +169,9 @@ curl http://localhost:8080/api/v1
 
 #### POST /api/v1
 
-Trigger the PR-creation workflow for a Google Doc: extract suggestions, push the parse result to a branch on the target repository, and open a Copilot-assigned issue that drives PR creation.
+Trigger the PR-creation workflow for a Google Doc: extract suggestions, have an OpenRouter model apply them directly to a checkout of the target repository, and open a pull request with the result.
+
+The call is synchronous and can take several minutes while the model works (it is capped at 20 minutes), so make sure any proxy in front of the API allows long requests.
 
 Request body:
 
@@ -162,9 +191,12 @@ Notes:
 
 Responses:
 
-- `201 Created` with `{"code":201,"status":"success","issue_url":"...","branch":"..."}` on success.
+- `201 Created` with `{"code":201,"status":"success","pull_request_url":"...","branch":"..."}` when the pull request was opened.
+- `200 OK` with `"status":"skipped"`, the existing `pull_request_url` and a `warning` when an **open pull request already exists** for this repository and document. Nothing is cloned and the model is not called.
+- `200 OK` with `"status":"partial"` or `"success"`, no `pull_request_url` and a `warnings` list when there was nothing to open a pull request for (the document had no suggestions, or the model changed no files).
+- `409 Conflict` with `"status":"in_progress"` when an identical job is already running. Retry later, or wait for the first request to finish.
 - `400 Bad Request` for invalid JSON or missing `doc_id` / `github_repo`.
-- `500 Internal Server Error` if GitHub auth is not configured or the workflow fails.
+- `500 Internal Server Error` if GitHub auth or the OpenRouter token is not configured, or the workflow fails (including the model failing to finish). Nothing is pushed in that case.
 
 Example:
 

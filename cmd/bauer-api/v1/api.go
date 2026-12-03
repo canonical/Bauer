@@ -5,6 +5,7 @@ import (
 	"bauer/cmd/bauer-api/types"
 	"bauer/internal/github"
 	"bauer/internal/workflow"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -12,12 +13,13 @@ import (
 )
 
 // WorkflowPost handles requests to trigger the PR-creation workflow on a target
-// repository. It extracts suggestions from a Google Doc, pushes the parse result
-// to a branch, and opens a Copilot-assigned issue that drives PR creation.
+// repository. It extracts suggestions from a Google Doc, has an OpenRouter model
+// apply them directly to a checkout of the repository, and opens a pull request
+// with the result.
 //
 // Secrets are never read from the request body: the service account credentials
-// come from the server configuration and the GitHub token is resolved from the
-// process environment / gh CLI.
+// and the OpenRouter token come from the server configuration and the GitHub
+// token is resolved from the process environment / gh CLI.
 func WorkflowPost(rc types.RouteConfig) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		requestID, ok := r.Context().Value("requestID").(string)
@@ -47,9 +49,17 @@ func WorkflowPost(rc types.RouteConfig) func(w http.ResponseWriter, r *http.Requ
 		}
 
 		// Resolve the GitHub token server-side; it is never accepted in the body.
-		// Parse-only mode never touches GitHub, so no token is required.
+		// Parse-only mode never touches GitHub or the model, so no tokens are required.
 		var token string
 		if !payload.ParseOnly {
+			if rc.APIConfig.OpenRouterToken == "" {
+				slog.Error("openrouter token is not configured", "requestID", requestID)
+				if err := types.InternalError(fmt.Errorf("model provider not configured")).Render(w, r); err != nil {
+					slog.Error("error writing response", "error", err.Error(), "requestID", requestID)
+				}
+				return
+			}
+
 			token, err = github.GetGitHubToken()
 			if err != nil {
 				slog.Error("failed to resolve github token", "error", err.Error(), "requestID", requestID)
@@ -68,6 +78,8 @@ func WorkflowPost(rc types.RouteConfig) func(w http.ResponseWriter, r *http.Requ
 		input := workflow.WorkflowInput{
 			GitHubRepo:      payload.GitHubRepo,
 			GitHubToken:     token,
+			OpenRouterToken: rc.APIConfig.OpenRouterToken,
+			OpenRouterModel: rc.APIConfig.OpenRouterModel,
 			BranchPrefix:    branchPrefix,
 			DocID:           payload.DocID,
 			CredentialsJSON: rc.APIConfig.CredentialsJSON,
@@ -83,13 +95,47 @@ func WorkflowPost(rc types.RouteConfig) func(w http.ResponseWriter, r *http.Requ
 			"doc_id", payload.DocID,
 		)
 
-		out, err := workflow.ExecuteWorkflow(r.Context(), input, rc.Orchestrator)
+		// Reject a duplicate while the same job is already running. Parse-only
+		// requests have no side effects, and an unparsable repo/doc is left for
+		// the workflow to report.
+		if !payload.ParseOnly {
+			if jobKey, keyErr := workflow.JobKey(payload.GitHubRepo, payload.DocID); keyErr == nil {
+				release, started := inflight.start(jobKey)
+				if !started {
+					slog.Warn("duplicate workflow request rejected", "requestID", requestID, "job", jobKey)
+					resp := &types.WorkflowResponse{
+						Code:   http.StatusConflict,
+						Status: "in_progress",
+						Error:  "an identical job is already running for this repository and document",
+					}
+					if err := resp.Render(w, r); err != nil {
+						slog.Error("error writing response", "error", err.Error(), "requestID", requestID)
+					}
+					return
+				}
+				defer release()
+			}
+		}
+
+		// The local clone is only needed for the duration of the workflow.
+		defer func() {
+			slog.Info("cleaning up local repository", "local_path", input.LocalRepoPath, "for requestID", requestID)
+			if err := github.RemoveLocalRepo(input.LocalRepoPath); err != nil {
+				slog.Error("failed to cleanup local repository", "error", err.Error(), "requestID", requestID)
+			}
+		}()
+
+		// Detach from the request so a client/ingress timeout doesn't abort the run
+		ctx := context.WithoutCancel(r.Context())
+
+		out, err := workflow.ExecuteWorkflow(ctx, input, rc.Orchestrator)
 		if err != nil {
 			slog.Error("workflow execution failed", "error", err.Error(), "requestID", requestID)
 			resp := &types.WorkflowResponse{
-				Code:   http.StatusInternalServerError,
-				Status: "failed",
-				Error:  err.Error(),
+				Code:     http.StatusInternalServerError,
+				Status:   "failed",
+				Warnings: out.Warnings,
+				Error:    err.Error(),
 			}
 			if renderErr := resp.Render(w, r); renderErr != nil {
 				slog.Error("error writing response", "error", renderErr.Error(), "requestID", requestID)
@@ -99,25 +145,27 @@ func WorkflowPost(rc types.RouteConfig) func(w http.ResponseWriter, r *http.Requ
 
 		slog.Info("workflow executed successfully",
 			"requestID", requestID,
-			"issue_url", out.FinalizationInfo.Issue.URL,
+			"status", out.Status,
+			"pull_request_url", out.FinalizationInfo.PullRequest.URL,
 			"branch", out.RepositoryInfo.BranchName,
 		)
 
+		// 201 when something was created (a PR, or the parse result in parse-only
+		// mode); 200 when nothing new was created: the run found nothing to
+		// change, or an open PR already existed and the run was skipped.
+		code := http.StatusCreated
+		if !payload.ParseOnly && (out.FinalizationInfo.PullRequest.URL == "" || out.Status == workflow.StatusSkipped) {
+			code = http.StatusOK
+		}
 		resp := &types.WorkflowResponse{
-			Code:     http.StatusCreated,
-			Status:   out.Status,
-			IssueURL: out.FinalizationInfo.Issue.URL,
-			Branch:   out.RepositoryInfo.BranchName,
+			Code:           code,
+			Status:         out.Status,
+			PullRequestURL: out.FinalizationInfo.PullRequest.URL,
+			Branch:         out.RepositoryInfo.BranchName,
+			Warnings:       out.Warnings,
 		}
 		if err := resp.Render(w, r); err != nil {
 			slog.Error("error writing response", "error", err.Error(), "requestID", requestID)
-		}
-
-		// Cleanup: remove the temporary local repository after the workflow completes.
-		slog.Info("cleaning up local repository", "local_path", input.LocalRepoPath, "for requestID", requestID)
-
-		if err := github.RemoveLocalRepo(input.LocalRepoPath); err != nil {
-			slog.Error("failed to cleanup local repository", "error", err.Error(), "requestID", requestID)
 		}
 	}
 }

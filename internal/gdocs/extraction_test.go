@@ -882,3 +882,29 @@ func TestParseDocIDAndTab(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractMetadataTable_SuggestedURLHasNoWhitespace(t *testing.T) {
+	row := func(key, value string) *docs.TableRow {
+		return &docs.TableRow{TableCells: []*docs.TableCell{
+			{Content: createContent(key)},
+			{Content: createContent(value)},
+		}}
+	}
+	doc := &docs.Document{Body: &docs.Body{Content: []*docs.StructuralElement{{
+		StartIndex: 1,
+		EndIndex:   100,
+		Table: &docs.Table{TableRows: []*docs.TableRow{
+			row("Metadata", ""),
+			// A line break and spaces inside the cell, as when a long URL wraps.
+			row("Suggested URL", " canonical.com/solutions/open-source\n-security \n"),
+		}},
+	}}}}
+
+	got := ExtractMetadataTable(doc, "")
+	if got == nil {
+		t.Fatal("expected metadata")
+	}
+	if want := "canonical.com/solutions/open-source-security"; got.SuggestedUrl != want {
+		t.Errorf("SuggestedUrl = %q, want %q", got.SuggestedUrl, want)
+	}
+}

@@ -50,11 +50,12 @@ func (r *Response) Render(w http.ResponseWriter, _ *http.Request) error {
 
 // WorkflowResponse is the response returned by the PR-creation workflow endpoint.
 type WorkflowResponse struct {
-	Code     int    `json:"code"`
-	Status   string `json:"status"`
-	IssueURL string `json:"issue_url,omitempty"`
-	Branch   string `json:"branch,omitempty"`
-	Error    string `json:"error,omitempty"`
+	Code           int      `json:"code"`
+	Status         string   `json:"status"`
+	PullRequestURL string   `json:"pull_request_url,omitempty"`
+	Branch         string   `json:"branch,omitempty"`
+	Warnings       []string `json:"warnings,omitempty"`
+	Error          string   `json:"error,omitempty"`
 }
 
 func (r *WorkflowResponse) Render(w http.ResponseWriter, _ *http.Request) error {

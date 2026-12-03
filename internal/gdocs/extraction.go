@@ -496,7 +496,10 @@ func extractMetadataFromDocumentTab(docTab *docs.DocumentTab) *MetadataTable {
 		} else if strings.Contains(keyLower, "page description") || strings.Contains(keyLower, "description") {
 			metadata.PageDescription = value
 		} else if strings.Contains(keyLower, "url") || strings.Contains(keyLower, "page url") {
-			metadata.SuggestedUrl = value
+			// A URL never contains whitespace; a stray line break in the cell
+			// (for example from wrapping a long URL) would otherwise corrupt
+			// file paths, PR titles and demo links built from it.
+			metadata.SuggestedUrl = strings.Join(strings.Fields(value), "")
 		}
 	}
 

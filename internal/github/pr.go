@@ -2,9 +2,12 @@ package github
 
 import (
 	"bauer/internal/env"
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os/exec"
+	"strconv"
 	"strings"
 )
 
@@ -103,6 +106,41 @@ func CreatePR(owner, repo string, opts CreatePROptions) (string, error) {
 	return prURL, nil
 }
 
+// PullRequestNumber extracts the number from a pull request URL such as
+// https://github.com/owner/repo/pull/123.
+func PullRequestNumber(prURL string) (int, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(prURL), "/")
+	n, err := strconv.Atoi(trimmed[strings.LastIndex(trimmed, "/")+1:])
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("invalid pull request URL: %q", prURL)
+	}
+	return n, nil
+}
+
+// UpdatePRBody replaces the body of an existing pull request.
+//
+// It uses the REST API rather than "gh pr edit": that command runs a GraphQL
+// query which also reads org teams, projects and reviewers, and fails with
+// tokens that only have the "repo" scope.
+func UpdatePRBody(owner, repo string, number int, body string) error {
+	if number <= 0 {
+		return fmt.Errorf("pull request number is required")
+	}
+	payload, err := json.Marshal(map[string]string{"body": body})
+	if err != nil {
+		return fmt.Errorf("failed to encode PR body: %w", err)
+	}
+	cmd := ghCommand("api", "--method", "PATCH",
+		fmt.Sprintf("repos/%s/%s/pulls/%d", owner, repo, number),
+		"--input", "-",
+	)
+	cmd.Stdin = bytes.NewReader(payload)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to update PR #%d body: %w, output: %s", number, err, output)
+	}
+	return nil
+}
+
 // GetPRURL constructs a PR URL from repo and PR number
 func GetPRURL(owner, repo, prNumber string) string {
 	return fmt.Sprintf("https://github.com/%s/%s/pull/%s", owner, repo, prNumber)
@@ -187,4 +225,43 @@ func GetBranchStatus(localPath, branchName string) (*BranchStatus, error) {
 	}
 
 	return status, nil
+}
+
+// OpenPullRequest identifies an open pull request.
+type OpenPullRequest struct {
+	Number int    `json:"number"`
+	URL    string `json:"url"`
+	Title  string `json:"title"`
+}
+
+// FindOpenPullRequest returns the open pull request whose head branch is
+// headBranch, or nil if there is none. Requires gh CLI authentication.
+func FindOpenPullRequest(owner, repo, headBranch string) (*OpenPullRequest, error) {
+	cmd := ghCommand("pr", "list",
+		"--repo", fmt.Sprintf("%s/%s", owner, repo),
+		"--head", headBranch,
+		"--state", "open",
+		"--json", "number,url,title",
+		"--limit", "1",
+	)
+	output, err := cmd.Output()
+	if err != nil {
+		stderr := ""
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			stderr = string(exitErr.Stderr)
+		}
+		return nil, fmt.Errorf("failed to list pull requests for %s: %w, output: %s", headBranch, err, stderr)
+	}
+	return parseOpenPullRequest(output)
+}
+
+func parseOpenPullRequest(output []byte) (*OpenPullRequest, error) {
+	var prs []OpenPullRequest
+	if err := json.Unmarshal(output, &prs); err != nil {
+		return nil, fmt.Errorf("failed to parse pull request list: %w", err)
+	}
+	if len(prs) == 0 {
+		return nil, nil
+	}
+	return &prs[0], nil
 }
