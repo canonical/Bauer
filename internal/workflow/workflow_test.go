@@ -321,6 +321,29 @@ func withSuggestions() *orchestrator.OrchestrationResult {
 	return result
 }
 
+func TestResolveAssignee(t *testing.T) {
+	in := WorkflowInput{AssigneeEmail: "jane@canonical.com"}
+
+	if login, warning := resolveAssignee(context.Background(), in); login != "" || !strings.Contains(warning, "not configured") {
+		t.Errorf("without a resolver got %q, %q", login, warning)
+	}
+
+	in.ResolveAssignee = func(_ context.Context, email string) (string, error) {
+		if email != "jane@canonical.com" {
+			t.Errorf("email = %q", email)
+		}
+		return "janedoe", nil
+	}
+	if login, warning := resolveAssignee(context.Background(), in); login != "janedoe" || warning != "" {
+		t.Errorf("got %q, %q", login, warning)
+	}
+
+	in.ResolveAssignee = func(context.Context, string) (string, error) { return "", context.DeadlineExceeded }
+	if login, warning := resolveAssignee(context.Background(), in); login != "" || !strings.Contains(warning, "jane@canonical.com") {
+		t.Errorf("a failed lookup must yield a warning, got %q, %q", login, warning)
+	}
+}
+
 func TestExecuteWorkflow_SkipsWhenOpenPullRequestExists(t *testing.T) {
 	var gotOwner, gotRepo, gotBranch string
 	stubGitHub(t, func(owner, repo, branch string) (*github.OpenPullRequest, error) {

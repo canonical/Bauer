@@ -111,6 +111,18 @@ The model that applies the suggestions is called through [OpenRouter](https://op
 The model can only read and edit files inside the cloned repository (it has no shell, and cannot touch `.git` or `.github`), and each run is limited to 20 minutes. Always review the pull request: the changes are AI-generated. A typical run with the default model costs well under a cent, and the cost is printed by the CLI and logged by the API.
 
 
+### directory-api
+
+Assigning pull requests needs [directory-api](https://github.com/canonical/directory-api) to map an email address to a GitHub username (the employee's `github` field). It is optional.
+
+| Environment variable                                   | Purpose                                                                                  |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| `APP_DIRECTORY_API_URL` / `DIRECTORY_API_URL`          | Base URL (the `/graphql/` path is added if missing), from the charm option `directory-api-url` |
+| `APP_DIRECTORY_API_TOKEN_VALUE`                        | Token, set from the charm secret option `directory-api-token`                             |
+| `APP_DIRECTORY_API_TOKEN` / `DIRECTORY_API_TOKEN`      | Token for local development (`.env.local` is loaded by `task`)                            |
+
+directory-api is only reachable from inside the Canonical network, so the Bauer host must be able to reach it.
+
 ## API usage
 
 The API server exposes a small HTTP surface for triggering the PR-creation workflow and checking health.
@@ -179,7 +191,9 @@ Request body:
   "doc_id": "<google-doc-id>",
   "github_repo": "owner/repo",
   "branch_prefix": "bauer",
-  "page_refresh": false
+  "page_refresh": false,
+  "assignee_email": "person@canonical.com",
+  "jira_url": "https://warthogs.atlassian.net/browse/WD-123"
 }
 ```
 
@@ -187,6 +201,9 @@ Notes:
 
 - `doc_id` and `github_repo` are required.
 - `branch_prefix` defaults to `bauer` if omitted.
+- `assignee_email` (optional) is the person to assign the pull request to, normally the Jira ticket's assignee. Bauer looks up their GitHub username in [directory-api](#directory-api) and assigns the pull request after creating it. This is best-effort: if the email is unknown, has no GitHub username, the user cannot be assigned on the repository, or directory-api is unconfigured or unreachable, the pull request is still opened and a `warnings` entry explains why.
+- `jira_url` (optional) must be an `http(s)` URL (`400` otherwise). It is listed as `Jira ticket` under **Source Document** in the pull request description.
+- Unknown fields are rejected with `400`, so deploy Bauer before adding `assignee_email` / `jira_url` to the Jira automation. In Jira use `"assignee_email": "{{issue.assignee.emailAddress}}"` and `"jira_url": "{{issue.url}}"`; both may be empty.
 
 Responses:
 

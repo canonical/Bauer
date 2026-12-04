@@ -21,4 +21,13 @@ type WorkflowPost struct {
 	// ParseOnly enables parse-only mode, which generates a json file
 	// containing the parsed suggestions without creating a branch or PR.
 	ParseOnly bool `json:"parse_only"`
+
+	// AssigneeEmail is the email of the person to assign the pull request to,
+	// typically the Jira ticket's assignee. It is resolved to a GitHub username
+	// through directory-api. Optional; empty means no assignee.
+	AssigneeEmail string `json:"assignee_email"`
+
+	// JiraURL is the URL of the Jira ticket, listed in the pull request
+	// description. Optional; must be an http(s) URL when set.
+	JiraURL string `json:"jira_url"`
 }

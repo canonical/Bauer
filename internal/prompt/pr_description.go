@@ -51,6 +51,23 @@ func BuildPRDescription(result *gdocs.ProcessingResult, usePageRefresh bool) str
 	return body
 }
 
+// AddJiraTicket lists the Jira ticket as the first item of the Source Document
+// section, or appends it when the section is missing. It returns body unchanged
+// when jiraURL is empty.
+func AddJiraTicket(body, jiraURL string) string {
+	jiraURL = strings.TrimSpace(jiraURL)
+	if jiraURL == "" {
+		return body
+	}
+	line := "- Jira ticket: " + jiraURL
+	const heading = "## Source Document\n\n"
+	if i := strings.Index(body, heading); i >= 0 {
+		i += len(heading)
+		return body[:i] + line + "\n" + body[i:]
+	}
+	return strings.TrimRight(body, "\n") + "\n\n" + line + "\n"
+}
+
 // maxModelReportChars keeps the PR body well under GitHub's 65,536 character limit.
 const maxModelReportChars = 20000
 
