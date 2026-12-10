@@ -34,6 +34,7 @@ var (
 	setupGitHubAuth     = github.SetupGitHubAuth
 	findOpenPullRequest = github.FindOpenPullRequest
 	updatePRBody        = github.UpdatePRBody
+	addPRAssignees      = github.AddPRAssignees
 )
 
 // JobKey returns a stable identifier for "apply this document tab to this
@@ -320,6 +321,17 @@ func ExecuteWorkflow(ctx context.Context, input WorkflowInput, orch orchestrator
 		output.FinalizationInfo.PullRequest.Number = existing.Number
 		output.FinalizationInfo.PullRequest.Title = existing.Title
 		output.Warnings = append(output.Warnings, fmt.Sprintf("an open pull request already exists for this document (%s); no new run was started", existing.URL))
+
+		// Retry the assignment, so a request that failed to assign the first
+		// time (or lacked an assignee) can be repaired by sending it again.
+		// Adding an assignee that is already assigned is a no-op.
+		if input.AssigneeEmail != "" {
+			if login, warning := resolveAssignee(ctx, input); warning != "" {
+				output.Warnings = append(output.Warnings, warning)
+			} else if err := addPRAssignees(existing.URL, []string{login}); err != nil {
+				output.Warnings = append(output.Warnings, fmt.Sprintf("pull request not assigned: %v", err))
+			}
+		}
 		output.EndTime = time.Now()
 		output.TotalDuration = output.EndTime.Sub(output.StartTime)
 		return output, nil
