@@ -48,7 +48,7 @@ config:
       default: ""
     directory-api-token:
       type: secret
-      description: directory-api token used to look up employees.
+      description: directory-api token used to look up employees. The secret content must use the key `value`.
     project-id:
       type: string
       description: Google service account project_id.

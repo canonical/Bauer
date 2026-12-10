@@ -122,6 +122,8 @@ Assigning pull requests needs [directory-api](https://github.com/canonical/direc
 | `APP_DIRECTORY_API_TOKEN_VALUE`                        | Token, set from the charm secret option `directory-api-token`                             |
 | `APP_DIRECTORY_API_TOKEN` / `DIRECTORY_API_TOKEN`      | Token for local development (`.env.local` is loaded by `task`)                            |
 
+The `directory-api-token` secret must hold the token under the key `value` (for example `juju add-secret directory-api-token value=<token>`), because the charm exposes each key as `APP_DIRECTORY_API_TOKEN_<KEY>`.
+
 directory-api is only reachable from inside the Canonical network, so the Bauer host must be able to reach it.
 
 ## API usage
