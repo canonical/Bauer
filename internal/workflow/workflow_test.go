@@ -304,10 +304,11 @@ func TestJobBranch(t *testing.T) {
 // stubGitHub replaces the GitHub seams for the duration of a test.
 func stubGitHub(t *testing.T, find func(owner, repo, branch string) (*github.OpenPullRequest, error)) {
 	t.Helper()
-	origAuth, origFind := setupGitHubAuth, findOpenPullRequest
+	origAuth, origFind, origAssign := setupGitHubAuth, findOpenPullRequest, addPRAssignees
 	setupGitHubAuth = func(string) error { return nil }
 	findOpenPullRequest = find
-	t.Cleanup(func() { setupGitHubAuth, findOpenPullRequest = origAuth, origFind })
+	addPRAssignees = func(string, []string) error { return nil }
+	t.Cleanup(func() { setupGitHubAuth, findOpenPullRequest, addPRAssignees = origAuth, origFind, origAssign })
 }
 
 func withSuggestions() *orchestrator.OrchestrationResult {
@@ -319,6 +320,29 @@ func withSuggestions() *orchestrator.OrchestrationResult {
 		}},
 	}
 	return result
+}
+
+func TestResolveAssignee(t *testing.T) {
+	in := WorkflowInput{AssigneeEmail: "jane@canonical.com"}
+
+	if login, warning := resolveAssignee(context.Background(), in); login != "" || !strings.Contains(warning, "not configured") {
+		t.Errorf("without a resolver got %q, %q", login, warning)
+	}
+
+	in.ResolveAssignee = func(_ context.Context, email string) (string, error) {
+		if email != "jane@canonical.com" {
+			t.Errorf("email = %q", email)
+		}
+		return "janedoe", nil
+	}
+	if login, warning := resolveAssignee(context.Background(), in); login != "janedoe" || warning != "" {
+		t.Errorf("got %q, %q", login, warning)
+	}
+
+	in.ResolveAssignee = func(context.Context, string) (string, error) { return "", context.DeadlineExceeded }
+	if login, warning := resolveAssignee(context.Background(), in); login != "" || !strings.Contains(warning, "jane@canonical.com") {
+		t.Errorf("a failed lookup must yield a warning, got %q, %q", login, warning)
+	}
 }
 
 func TestExecuteWorkflow_SkipsWhenOpenPullRequestExists(t *testing.T) {
@@ -362,6 +386,57 @@ func TestExecuteWorkflow_SkipsWhenOpenPullRequestExists(t *testing.T) {
 	if _, statErr := os.Stat(localPath); !os.IsNotExist(statErr) {
 		t.Errorf("the repository must not be cloned when a PR already exists (stat err: %v)", statErr)
 	}
+}
+
+func TestExecuteWorkflow_SkippedRunRetriesAssignment(t *testing.T) {
+	const prURL = "https://github.com/owner/repo/pull/7"
+	stubGitHub(t, func(string, string, string) (*github.OpenPullRequest, error) {
+		return &github.OpenPullRequest{Number: 7, URL: prURL, Title: "T"}, nil
+	})
+	var gotURL string
+	var gotUsers []string
+	addPRAssignees = func(url string, users []string) error { gotURL, gotUsers = url, users; return nil }
+
+	run := func(resolve func(context.Context, string) (string, error)) *WorkflowOutput {
+		output, err := ExecuteWorkflow(context.Background(), WorkflowInput{
+			DocID:           "doc-123",
+			GitHubRepo:      "owner/repo",
+			GitHubToken:     "token",
+			OpenRouterToken: "test-token",
+			OutputDir:       t.TempDir(),
+			LocalRepoPath:   filepath.Join(t.TempDir(), "clone"),
+			AssigneeEmail:   "jane@canonical.com",
+			ResolveAssignee: resolve,
+		}, &mockOrchestrator{result: withSuggestions()})
+		if err != nil {
+			t.Fatalf("ExecuteWorkflow: %v", err)
+		}
+		if output.Status != StatusSkipped {
+			t.Fatalf("Status = %q, want skipped", output.Status)
+		}
+		return output
+	}
+
+	run(func(context.Context, string) (string, error) { return "janedoe", nil })
+	if gotURL != prURL || len(gotUsers) != 1 || gotUsers[0] != "janedoe" {
+		t.Errorf("assigned %v on %q, want janedoe on %q", gotUsers, gotURL, prURL)
+	}
+
+	t.Run("lookup failure is a warning", func(t *testing.T) {
+		gotURL = ""
+		out := run(func(context.Context, string) (string, error) { return "", context.DeadlineExceeded })
+		if gotURL != "" || len(out.Warnings) != 2 || !strings.Contains(out.Warnings[1], "not assigned") {
+			t.Errorf("warnings = %v, assigned on %q", out.Warnings, gotURL)
+		}
+	})
+
+	t.Run("assignment failure is a warning", func(t *testing.T) {
+		addPRAssignees = func(string, []string) error { return context.Canceled }
+		out := run(func(context.Context, string) (string, error) { return "janedoe", nil })
+		if len(out.Warnings) != 2 || !strings.Contains(out.Warnings[1], "not assigned") {
+			t.Errorf("warnings = %v", out.Warnings)
+		}
+	})
 }
 
 func TestExecuteWorkflow_FailsClosedWhenPullRequestLookupFails(t *testing.T) {

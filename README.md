@@ -111,6 +111,20 @@ The model that applies the suggestions is called through [OpenRouter](https://op
 The model can only read and edit files inside the cloned repository (it has no shell, and cannot touch `.git` or `.github`), and each run is limited to 20 minutes. Always review the pull request: the changes are AI-generated. A typical run with the default model costs well under a cent, and the cost is printed by the CLI and logged by the API.
 
 
+### directory-api
+
+Assigning pull requests needs [directory-api](https://github.com/canonical/directory-api) to map an email address to a GitHub username (the employee's `github` field). It is optional.
+
+| Environment variable                                   | Purpose                                                                                  |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| `APP_DIRECTORY_API_URL` / `DIRECTORY_API_URL`          | Base URL (the `/graphql/` path is added if missing), from the charm option `directory-api-url` |
+| `APP_DIRECTORY_API_TOKEN_VALUE`                        | Token, set from the charm secret option `directory-api-token`                             |
+| `APP_DIRECTORY_API_TOKEN` / `DIRECTORY_API_TOKEN`      | Token for local development (`.env.local` is loaded by `task`)                            |
+
+The `directory-api-token` secret must hold the token under the key `value` (for example `juju add-secret directory-api-token value=<token>`), because the charm exposes each key as `APP_DIRECTORY_API_TOKEN_<KEY>`.
+
+directory-api is only reachable from inside the Canonical network, so the Bauer host must be able to reach it.
+
 ## API usage
 
 The API server exposes a small HTTP surface for triggering the PR-creation workflow and checking health.
@@ -149,7 +163,7 @@ The server listens on the port set by the `APP_PORT` environment variable (injec
 A job is identified by the target repository plus the Google Doc and tab. Equivalent spellings map to the same job: a bare doc ID or a full Docs URL, any capitalization of the repository, and ignored URL parameters such as `usp=sharing`.
 
 - **Duplicate while running:** a second request for the same job returns `409` and does not start another run. Parse-only requests are never blocked.
-- **PR already open:** if an open pull request for the job exists, the request returns `200` with `"status":"skipped"` and that PR's URL. This is checked before the repository is cloned or the model is called, so repeat triggers are free. If the check itself fails, the request fails rather than risk a duplicate PR.
+- **PR already open:** if an open pull request for the job exists, the request returns `200` with `"status":"skipped"` and that PR's URL. This is checked before the repository is cloned or the model is called, so repeat triggers are free. If the request carries an `assignee_email`, the assignment is retried on the existing PR (adding an already-assigned user is a no-op), so a PR that was left unassigned can be fixed by sending the request again. If the check itself fails, the request fails rather than risk a duplicate PR.
 - **Merged or closed PRs do not block a re-run.** If the document gets new suggestions after the earlier PR was merged, triggering again opens a new PR.
 - **Branch name:** each job pushes to a fixed branch, `<branch_prefix>/doc-suggestions-<12-char job key>`, so a retry after a partial failure reuses it. A leftover branch is replaced with `--force-with-lease`, which refuses if someone else pushed to it in the meantime. Use the same `branch_prefix` on every call for a job, because the existing-PR check looks the branch up by name.
 - **Limit:** the running-job guard is in memory, so with several API units it only de-duplicates requests that reach the same unit.
@@ -179,7 +193,9 @@ Request body:
   "doc_id": "<google-doc-id>",
   "github_repo": "owner/repo",
   "branch_prefix": "bauer",
-  "page_refresh": false
+  "page_refresh": false,
+  "assignee_email": "person@canonical.com",
+  "jira_url": "https://warthogs.atlassian.net/browse/WD-123"
 }
 ```
 
@@ -187,6 +203,9 @@ Notes:
 
 - `doc_id` and `github_repo` are required.
 - `branch_prefix` defaults to `bauer` if omitted.
+- `assignee_email` (optional) is the person to assign the pull request to, normally the Jira ticket's assignee. Bauer looks up their GitHub username in [directory-api](#directory-api) and assigns the pull request after creating it. This is best-effort: if the email is unknown, has no GitHub username, the user cannot be assigned on the repository, or directory-api is unconfigured or unreachable, the pull request is still opened and a `warnings` entry explains why.
+- `jira_url` (optional) must be an `http(s)` URL (`400` otherwise). It is listed as `Jira ticket` under **Source Document** in the pull request description.
+- Unknown fields are rejected with `400`, so deploy Bauer before adding `assignee_email` / `jira_url` to the Jira automation. In Jira use `"assignee_email": "{{issue.assignee.emailAddress}}"` and `"jira_url": "{{issue.url}}"`; both may be empty.
 
 Responses:
 

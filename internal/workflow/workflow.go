@@ -34,6 +34,7 @@ var (
 	setupGitHubAuth     = github.SetupGitHubAuth
 	findOpenPullRequest = github.FindOpenPullRequest
 	updatePRBody        = github.UpdatePRBody
+	addPRAssignees      = github.AddPRAssignees
 )
 
 // JobKey returns a stable identifier for "apply this document tab to this
@@ -85,6 +86,16 @@ type WorkflowInput struct {
 
 	// Local repository path
 	LocalRepoPath string
+
+	// AssigneeEmail is the email of the person the pull request is assigned to
+	// (the Jira ticket's assignee). Optional.
+	AssigneeEmail string
+	// ResolveAssignee maps AssigneeEmail to a GitHub username. When nil, the
+	// assignee cannot be resolved and the pull request is left unassigned.
+	ResolveAssignee func(ctx context.Context, email string) (string, error)
+
+	// JiraURL links the Jira ticket in the pull request description. Optional.
+	JiraURL string
 }
 
 // WorkflowOutput represents the complete workflow execution result
@@ -310,6 +321,17 @@ func ExecuteWorkflow(ctx context.Context, input WorkflowInput, orch orchestrator
 		output.FinalizationInfo.PullRequest.Number = existing.Number
 		output.FinalizationInfo.PullRequest.Title = existing.Title
 		output.Warnings = append(output.Warnings, fmt.Sprintf("an open pull request already exists for this document (%s); no new run was started", existing.URL))
+
+		// Retry the assignment, so a request that failed to assign the first
+		// time (or lacked an assignee) can be repaired by sending it again.
+		// Adding an assignee that is already assigned is a no-op.
+		if input.AssigneeEmail != "" {
+			if login, warning := resolveAssignee(ctx, input); warning != "" {
+				output.Warnings = append(output.Warnings, warning)
+			} else if err := addPRAssignees(existing.URL, []string{login}); err != nil {
+				output.Warnings = append(output.Warnings, fmt.Sprintf("pull request not assigned: %v", err))
+			}
+		}
 		output.EndTime = time.Now()
 		output.TotalDuration = output.EndTime.Sub(output.StartTime)
 		return output, nil
@@ -389,9 +411,19 @@ func ExecuteWorkflow(ctx context.Context, input WorkflowInput, orch orchestrator
 	label := suggestionsLabel(extraction, input.DocID)
 	commitMessage := fmt.Sprintf("Apply BAU suggestions for %s", label)
 	prTitle := commitMessage
-	summary := prompt.BuildPRDescription(extraction, input.PageRefresh)
+	summary := prompt.AddJiraTicket(prompt.BuildPRDescription(extraction, input.PageRefresh), input.JiraURL)
 	// The demo URL contains the PR number, so it is added after the PR exists.
 	prBody := prompt.AppendModelReport(summary, client.Model(), agentResult.Summary, "", "")
+
+	var assignees []string
+	if input.AssigneeEmail != "" {
+		login, warning := resolveAssignee(ctx, input)
+		if warning != "" {
+			output.Warnings = append(output.Warnings, warning)
+		} else {
+			assignees = []string{login}
+		}
+	}
 
 	finalized, err := github.FinalizeGitHubPhase(github.GitHubFinalizationInput{
 		LocalRepoPath: repoDir,
@@ -402,6 +434,7 @@ func ExecuteWorkflow(ctx context.Context, input WorkflowInput, orch orchestrator
 		CommitMessage: commitMessage,
 		PRTitle:       prTitle,
 		PRBody:        prBody,
+		Assignees:     assignees,
 	})
 	if err != nil {
 		return output.fail(err, "failed to finalize changes")
@@ -473,6 +506,20 @@ func applySuggestions(ctx context.Context, chat agent.ChatClient, repoDir string
 	ctx, cancel := context.WithTimeout(ctx, agentTimeout)
 	defer cancel()
 	return agent.Run(ctx, agent.Config{Client: chat, RepoDir: repoDir}, task)
+}
+
+// resolveAssignee turns the requested assignee email into a GitHub username.
+// Assigning is best-effort, so a failure is returned as a warning instead of an
+// error and the pull request is still opened.
+func resolveAssignee(ctx context.Context, input WorkflowInput) (login, warning string) {
+	if input.ResolveAssignee == nil {
+		return "", fmt.Sprintf("pull request not assigned: directory-api is not configured, cannot look up %s", input.AssigneeEmail)
+	}
+	login, err := input.ResolveAssignee(ctx, input.AssigneeEmail)
+	if err != nil {
+		return "", fmt.Sprintf("pull request not assigned: could not resolve %s to a GitHub user: %v", input.AssigneeEmail, err)
+	}
+	return login, ""
 }
 
 // suggestionsLabel names what the suggestions are for, preferring the page URL

@@ -42,6 +42,13 @@ config:
       type: string
       description: OpenRouter model ID that applies document suggestions. Must support tool calling.
       default: "deepseek/deepseek-v4.1-flash-1017"
+    directory-api-url:
+      type: string
+      description: Base URL of directory-api, used to map a Jira assignee's email to a GitHub username for PR assignment.
+      default: ""
+    directory-api-token:
+      type: secret
+      description: directory-api token used to look up employees. The secret content must use the key `value`.
     project-id:
       type: string
       description: Google service account project_id.

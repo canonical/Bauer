@@ -2,6 +2,7 @@ package types
 
 import (
 	"bauer/internal/config"
+	"bauer/internal/directory"
 	"bauer/internal/env"
 	"bauer/internal/gdocs"
 	"bauer/internal/openrouter"
@@ -32,6 +33,11 @@ type APIConfig struct {
 	// OpenRouterModel is the OpenRouter model ID that applies suggestions.
 	// Sourced from the charm config option "openrouter-model".
 	OpenRouterModel string
+
+	// Directory looks up employees (to map a Jira assignee to a GitHub user).
+	// Nil when directory-api is not configured; assignment is then skipped.
+	// Sourced from the charm options "directory-api-url" and "directory-api-token".
+	Directory *directory.Client
 }
 
 func LoadConfig() (*APIConfig, error) {
@@ -51,6 +57,7 @@ func LoadConfig() (*APIConfig, error) {
 	apiToken := env.GetGoEnv("API_TOKEN_VALUE")
 	openRouterToken := openrouter.TokenFromEnv()
 	openRouterModel := openrouter.ModelFromEnv()
+	directoryClient := directory.ClientFromEnv()
 
 	if *configFile != "" {
 		cfg, err := config.LoadFromJSONFile(*configFile)
@@ -64,6 +71,7 @@ func LoadConfig() (*APIConfig, error) {
 			APIToken:        apiToken,
 			OpenRouterToken: openRouterToken,
 			OpenRouterModel: openRouterModel,
+			Directory:       directoryClient,
 		}, nil
 	}
 
@@ -74,6 +82,7 @@ func LoadConfig() (*APIConfig, error) {
 		APIToken:        apiToken,
 		OpenRouterToken: openRouterToken,
 		OpenRouterModel: openRouterModel,
+		Directory:       directoryClient,
 	}
 
 	if err := cfg.Validate(); err != nil {

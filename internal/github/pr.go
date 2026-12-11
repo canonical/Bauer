@@ -106,6 +106,27 @@ func CreatePR(owner, repo string, opts CreatePROptions) (string, error) {
 	return prURL, nil
 }
 
+// AddPRAssignees assigns users to an existing pull request, identified by its URL.
+// It uses the REST API through gh rather than "gh pr edit", which fails on some
+// gh versions because it queries the deprecated Projects (classic) API.
+func AddPRAssignees(prURL string, assignees []string) error {
+	if len(assignees) == 0 {
+		return nil
+	}
+	owner, repo, number, err := parsePRURL(prURL)
+	if err != nil {
+		return err
+	}
+	args := []string{"api", "--method", "POST", fmt.Sprintf("repos/%s/%s/issues/%s/assignees", owner, repo, number)}
+	for _, a := range assignees {
+		args = append(args, "-f", "assignees[]="+a)
+	}
+	if output, err := ghCommand(args...).CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to assign %s: %w, output: %s", strings.Join(assignees, ","), err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
 // PullRequestNumber extracts the number from a pull request URL such as
 // https://github.com/owner/repo/pull/123.
 func PullRequestNumber(prURL string) (int, error) {
@@ -139,6 +160,15 @@ func UpdatePRBody(owner, repo string, number int, body string) error {
 		return fmt.Errorf("failed to update PR #%d body: %w, output: %s", number, err, output)
 	}
 	return nil
+}
+
+// parsePRURL splits https://github.com/<owner>/<repo>/pull/<number>.
+func parsePRURL(prURL string) (owner, repo, number string, err error) {
+	parts := strings.Split(strings.TrimPrefix(strings.TrimSpace(prURL), "https://github.com/"), "/")
+	if len(parts) < 4 || parts[2] != "pull" || parts[0] == "" || parts[1] == "" || parts[3] == "" {
+		return "", "", "", fmt.Errorf("unrecognized pull request URL %q", prURL)
+	}
+	return parts[0], parts[1], parts[3], nil
 }
 
 // GetPRURL constructs a PR URL from repo and PR number
