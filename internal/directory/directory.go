@@ -19,10 +19,12 @@ import (
 
 const requestTimeout = 15 * time.Second
 
-const githubByEmailQuery = `query ($filter: EmployeeFilterInput) {
+const employeeByEmailQuery = `query ($filter: EmployeeFilterInput) {
   employees(filter: $filter) {
+    name
     email
     github
+    mattermost
   }
 }`
 
@@ -31,6 +33,16 @@ var ErrNotFound = errors.New("no employee found for email")
 
 // ErrNoGitHubID is returned when the employee has no GitHub username on record.
 var ErrNoGitHubID = errors.New("employee has no GitHub username in the directory")
+
+// Employee is the subset of a directory-api employee record Bauer needs. The
+// GitHub and Mattermost handles are normalised (trimmed, no leading "@") and
+// empty when the employee has none on record.
+type Employee struct {
+	Name       string
+	Email      string
+	GitHub     string
+	Mattermost string
+}
 
 // Client queries directory-api.
 type Client struct {
@@ -73,46 +85,61 @@ func ClientFromEnv() *Client {
 // GitHubUsername returns the GitHub username of the employee with the given
 // email address.
 func (c *Client) GitHubUsername(ctx context.Context, email string) (string, error) {
+	employee, err := c.EmployeeByEmail(ctx, email)
+	if err != nil {
+		return "", err
+	}
+	if employee.GitHub == "" {
+		return "", ErrNoGitHubID
+	}
+	return employee.GitHub, nil
+}
+
+// EmployeeByEmail returns the employee with the given email address, or
+// ErrNotFound when there is none.
+func (c *Client) EmployeeByEmail(ctx context.Context, email string) (*Employee, error) {
 	email = strings.TrimSpace(email)
 	if email == "" {
-		return "", errors.New("email is empty")
+		return nil, errors.New("email is empty")
 	}
 
 	payload, err := json.Marshal(map[string]any{
-		"query":     githubByEmailQuery,
+		"query":     employeeByEmailQuery,
 		"variables": map[string]any{"filter": map[string]string{"email": email}},
 	})
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "token "+c.token)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("directory-api request failed: %w", err)
+		return nil, fmt.Errorf("directory-api request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", fmt.Errorf("failed to read directory-api response: %w", err)
+		return nil, fmt.Errorf("failed to read directory-api response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("directory-api returned status %d", resp.StatusCode)
+		return nil, fmt.Errorf("directory-api returned status %d", resp.StatusCode)
 	}
 
 	var parsed struct {
 		Data struct {
 			Employees []struct {
-				Email  string  `json:"email"`
-				GitHub *string `json:"github"`
+				Name       string  `json:"name"`
+				Email      string  `json:"email"`
+				GitHub     *string `json:"github"`
+				Mattermost *string `json:"mattermost"`
 			} `json:"employees"`
 		} `json:"data"`
 		Errors []struct {
@@ -120,26 +147,32 @@ func (c *Client) GitHubUsername(ctx context.Context, email string) (string, erro
 		} `json:"errors"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return "", fmt.Errorf("failed to parse directory-api response: %w", err)
+		return nil, fmt.Errorf("failed to parse directory-api response: %w", err)
 	}
 	if len(parsed.Errors) > 0 {
-		return "", fmt.Errorf("directory-api error: %s", parsed.Errors[0].Message)
+		return nil, fmt.Errorf("directory-api error: %s", parsed.Errors[0].Message)
 	}
 
 	for _, e := range parsed.Data.Employees {
 		if !strings.EqualFold(e.Email, email) {
 			continue
 		}
-		username := ""
-		if e.GitHub != nil {
-			username = strings.TrimPrefix(strings.TrimSpace(*e.GitHub), "@")
-		}
-		if username == "" {
-			return "", ErrNoGitHubID
-		}
-		return username, nil
+		return &Employee{
+			Name:       strings.TrimSpace(e.Name),
+			Email:      e.Email,
+			GitHub:     handle(e.GitHub),
+			Mattermost: handle(e.Mattermost),
+		}, nil
 	}
-	return "", ErrNotFound
+	return nil, ErrNotFound
+}
+
+// handle normalises a chat/VCS handle: trimmed, without a leading "@".
+func handle(v *string) string {
+	if v == nil {
+		return ""
+	}
+	return strings.TrimPrefix(strings.TrimSpace(*v), "@")
 }
 
 func graphQLEndpoint(baseURL string) string {

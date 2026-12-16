@@ -125,11 +125,24 @@ The `directory-api-token` secret must hold the token under the key `value` (for 
 
 directory-api is only reachable from inside the Canonical network, so the Bauer host must be able to reach it.
 
+### Mattermost (BAU bot)
+
+The notify endpoints DM a ticket's assignee through the BAU bot, a Mattermost incoming webhook. The assignee's Mattermost handle is read from [directory-api](#directory-api) (the employee's `mattermost` field), so the notify endpoints need **both** directory-api and the webhook configured; they return `503` otherwise.
+
+| Environment variable                   | Purpose                                                                                       |
+| -------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `APP_BAU_BOT_WEBHOOK_URL_VALUE`        | Webhook URL, set from the charm secret option `bau-bot-webhook-url`                           |
+| `BAU_BOT_WEBHOOK_URL`                  | Webhook URL for local development (`.env.local` is loaded by `task`)                          |
+
+The webhook URL embeds a secret key, so it is never logged or returned in responses. The `bau-bot-webhook-url` secret must hold the URL under the key `value` (for example `juju add-secret bau-bot-webhook-url value=<webhook-url>`).
+
+On PS7 the egress proxy must allow Bauer's subnets to reach `chat.canonical.com` (and `api.directory.canonical.com` for directory-api); both are rules in `ps7.conf` of `canonical-is-internal-proxy-configs`.
+
 ## API usage
 
-The API server exposes a small HTTP surface for triggering the PR-creation workflow and checking health.
+The API server exposes a small HTTP surface for triggering the PR-creation workflow, notifying ticket assignees on Mattermost, and checking health.
 
-Secrets are **never** accepted in request bodies. The Google service account credentials and the OpenRouter token are read from environment variables (see below), and the GitHub token is resolved from the server environment (`GITHUB_TOKEN` / `GH_TOKEN` / `gh auth token`).
+Secrets are **never** accepted in request bodies. The Google service account credentials, the OpenRouter token and the Mattermost webhook URL are read from environment variables (see below), and the GitHub token is resolved from the server environment (`GITHUB_TOKEN` / `GH_TOKEN` / `gh auth token`). `POST /api/v1` and the notify endpoints require `Authorization: Bearer <api-token>`.
 
 ### Credentials via environment variables
 Copy the `.env` file into `.env.local` and populate the Google API keys:
@@ -223,6 +236,89 @@ curl -X POST http://localhost:8080/api/v1 \
         -H 'Content-Type: application/json' \
         -d '{"doc_id":"<google-doc-id>","github_repo":"owner/repo"}'
 ```
+
+#### POST /api/v1/notify-bau
+
+Tell a Jira ticket's assignee on Mattermost, through the BAU bot, that a BAU task has been assigned to them. Needs [directory-api](#directory-api) and the [Mattermost webhook](#mattermost-bau-bot) configured. Requires `Authorization: Bearer <api-token>`.
+
+Request body:
+
+```json
+{
+  "jira_task_id": "WD-12345",
+  "assignee_email": "person@canonical.com",
+  "jira_url": "https://warthogs.atlassian.net/browse/WD-12345"
+}
+```
+
+- `jira_task_id` (required) is a Jira issue key such as `WD-12345`.
+- `assignee_email` (required) is the ticket's assignee. In a Jira automation use `{{issue.assignee.emailAddress}}`. Bauer maps it to a Mattermost handle through directory-api.
+- `jira_url` (optional) must be an `http(s)` URL. It links the task in the message (use `{{issue.url}}`); without it the message shows the plain task ID.
+- Unknown fields are rejected with `400`.
+
+The assignee receives a direct message from the BAU bot:
+
+```
+Hi <name>,
+You have been assigned a BAU task [WD-12345](https://warthogs.atlassian.net/browse/WD-12345).
+Please check the task details and take necessary actions.
+```
+
+#### POST /api/v1/notify-bauer
+
+Tell a Jira ticket's assignee on Mattermost that Bauer created a GitHub issue to apply the doc suggestions for their ticket. Same requirements as `notify-bau`.
+
+Request body:
+
+```json
+{
+  "jira_task_id": "WD-12345",
+  "assignee_email": "person@canonical.com",
+  "bauer_issue_url": "https://github.com/canonical/some-repo/issues/123"
+}
+```
+
+`bauer_issue_url` (required, `http(s)`) is only echoed in the message, it is not fetched. The other fields are as for `notify-bau`.
+
+```
+Hi <name>,
+
+Bauer has created a GitHub issue to apply the doc suggestions for WD-12345:
+
+https://github.com/canonical/some-repo/issues/123
+
+GitHub Copilot has been assigned and will open a pull request against this issue shortly.
+
+Watch the issue above for the linked PR once it's ready for review.
+```
+
+Responses (both notify endpoints):
+
+- `200 OK` with `{"code":200}` when the message was sent.
+- `400 Bad Request` for invalid JSON, unknown fields, or an invalid `jira_task_id`, `assignee_email` or URL.
+- `401 Unauthorized` for a missing or wrong token.
+- `404 Not Found` when directory-api has no employee for `assignee_email`, or the employee has no (valid) Mattermost handle. No message is sent.
+- `502 Bad Gateway` when directory-api or Mattermost fails or rejects the request (details are in the server log, never in the response).
+- `503 Service Unavailable` when directory-api or the webhook is not configured.
+
+Example:
+
+```bash
+curl -X POST http://localhost:8080/api/v1/notify-bauer \
+        -H "Authorization: Bearer $APP_API_TOKEN_VALUE" \
+        -H 'Content-Type: application/json' \
+        -d '{"jira_task_id":"WD-12345","assignee_email":"person@canonical.com","bauer_issue_url":"https://github.com/canonical/some-repo/issues/123"}'
+```
+
+##### Migrating from cs.canonical.com
+
+These endpoints replace `POST /api/notify-bau` and `POST /api/notify-bauer` on cs.canonical.com. When repointing the Jira automations and other callers:
+
+- Use the Bauer host and the `/api/v1/notify-*` paths.
+- Authenticate with `Authorization: Bearer <api-token>` instead of `Authorization: token <CS_AUTH_TOKEN>`.
+- Send `assignee_email` (and `jira_url` for `notify-bau`); Bauer no longer looks the assignee up in Jira.
+- Responses are JSON (`{"code":200}`) instead of the plain text `OK`.
+- The greeting always uses the employee's name from directory-api.
 
 
 ## Documentation

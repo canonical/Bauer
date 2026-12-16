@@ -5,6 +5,7 @@ import (
 	"bauer/internal/directory"
 	"bauer/internal/env"
 	"bauer/internal/gdocs"
+	"bauer/internal/mattermost"
 	"bauer/internal/openrouter"
 	"flag"
 )
@@ -38,6 +39,11 @@ type APIConfig struct {
 	// Nil when directory-api is not configured; assignment is then skipped.
 	// Sourced from the charm options "directory-api-url" and "directory-api-token".
 	Directory *directory.Client
+
+	// Mattermost sends direct messages through the BAU bot webhook. Nil when
+	// the webhook is not configured; the notify endpoints then return 503.
+	// Sourced from the charm secret option "bau-bot-webhook-url".
+	Mattermost *mattermost.Client
 }
 
 func LoadConfig() (*APIConfig, error) {
@@ -58,6 +64,7 @@ func LoadConfig() (*APIConfig, error) {
 	openRouterToken := openrouter.TokenFromEnv()
 	openRouterModel := openrouter.ModelFromEnv()
 	directoryClient := directory.ClientFromEnv()
+	mattermostClient := mattermost.ClientFromEnv()
 
 	if *configFile != "" {
 		cfg, err := config.LoadFromJSONFile(*configFile)
@@ -72,6 +79,7 @@ func LoadConfig() (*APIConfig, error) {
 			OpenRouterToken: openRouterToken,
 			OpenRouterModel: openRouterModel,
 			Directory:       directoryClient,
+			Mattermost:      mattermostClient,
 		}, nil
 	}
 
@@ -83,6 +91,7 @@ func LoadConfig() (*APIConfig, error) {
 		OpenRouterToken: openRouterToken,
 		OpenRouterModel: openRouterModel,
 		Directory:       directoryClient,
+		Mattermost:      mattermostClient,
 	}
 
 	if err := cfg.Validate(); err != nil {
