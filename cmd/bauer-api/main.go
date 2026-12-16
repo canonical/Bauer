@@ -41,6 +41,12 @@ func run() error {
 	// Guarded by a shared bearer token so it cannot be triggered anonymously.
 	mux.Handle("POST /api/v1", middleware.RequireAPIToken(cfg.APIToken)(http.HandlerFunc(v1.WorkflowPost(rc))))
 
+	// Mattermost notification endpoints, called by the Jira automations to DM a
+	// ticket's assignee through the BAU bot. Same shared bearer token.
+	requireToken := middleware.RequireAPIToken(cfg.APIToken)
+	mux.Handle("POST /api/v1/notify-bau", requireToken(http.HandlerFunc(v1.NotifyBAUPost(rc))))
+	mux.Handle("POST /api/v1/notify-bauer", requireToken(http.HandlerFunc(v1.NotifyBauerPost(rc))))
+
 	// The go-framework charm injects the port the workload should listen on via
 	// the APP_PORT environment variable. Fall back to the go-framework default
 	// of 8080 when it is not set (e.g. running outside the charm).

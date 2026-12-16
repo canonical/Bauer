@@ -72,6 +72,45 @@ func TestGitHubUsername(t *testing.T) {
 	}
 }
 
+func TestEmployeeByEmail(t *testing.T) {
+	t.Run("found, handles normalised", func(t *testing.T) {
+		got, err := serve(t, 200, `{"data":{"employees":[{"name":" Jane Doe ","email":"Jane@Canonical.com","github":"@janedoe","mattermost":" @jane.doe "}]}}`).
+			EmployeeByEmail(context.Background(), "jane@canonical.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := Employee{Name: "Jane Doe", Email: "Jane@Canonical.com", GitHub: "janedoe", Mattermost: "jane.doe"}
+		if *got != want {
+			t.Fatalf("got %+v, want %+v", *got, want)
+		}
+	})
+
+	t.Run("missing handles are empty", func(t *testing.T) {
+		got, err := serve(t, 200, `{"data":{"employees":[{"name":"Jane","email":"jane@canonical.com","github":null,"mattermost":null}]}}`).
+			EmployeeByEmail(context.Background(), "jane@canonical.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.GitHub != "" || got.Mattermost != "" {
+			t.Fatalf("got %+v, want empty handles", *got)
+		}
+	})
+
+	t.Run("ignores other employees", func(t *testing.T) {
+		_, err := serve(t, 200, `{"data":{"employees":[{"name":"Other","email":"jane.other@canonical.com","mattermost":"other"}]}}`).
+			EmployeeByEmail(context.Background(), "jane@canonical.com")
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("err = %v, want %v", err, ErrNotFound)
+		}
+	})
+
+	t.Run("empty email", func(t *testing.T) {
+		if _, err := serve(t, 200, `{}`).EmployeeByEmail(context.Background(), "  "); err == nil {
+			t.Fatal("expected an error")
+		}
+	})
+}
+
 func TestGraphQLEndpoint(t *testing.T) {
 	for in, want := range map[string]string{
 		"https://directory.wpe.internal":          "https://directory.wpe.internal/graphql/",

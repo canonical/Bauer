@@ -34,6 +34,14 @@ func InternalError(err error) *Response {
 	return &Response{Code: http.StatusInternalServerError, Error: err.Error()}
 }
 
+func BadGateway(err error) *Response {
+	return &Response{Code: http.StatusBadGateway, Error: err.Error()}
+}
+
+func ServiceUnavailable(err error) *Response {
+	return &Response{Code: http.StatusServiceUnavailable, Error: err.Error()}
+}
+
 func NotFound(err error) *Response {
 	return &Response{Code: http.StatusNotFound, Error: err.Error()}
 }

@@ -190,29 +190,47 @@ func WorkflowPost(rc types.RouteConfig) func(w http.ResponseWriter, r *http.Requ
 // validateJiraURL accepts an empty value or an absolute http(s) URL, so free
 // text cannot be injected into the pull request description.
 func validateJiraURL(raw string) (string, error) {
+	return validateHTTPURL(raw, "jira_url")
+}
+
+// validateHTTPURL accepts an empty value or an absolute http(s) URL without
+// whitespace, so free text cannot be injected into text built around it.
+func validateHTTPURL(raw, field string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", nil
 	}
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || strings.ContainsAny(raw, " \t\r\n") {
-		return "", fmt.Errorf("jira_url must be an http(s) URL")
+		return "", fmt.Errorf("%s must be an http(s) URL", field)
 	}
 	return raw, nil
 }
 
+// maxBodyBytes caps a request body; every endpoint takes a small JSON object.
+const maxBodyBytes = 1 << 20
+
 func getWorkflowFromRequest(w http.ResponseWriter, r *http.Request, requestID string) (*models.WorkflowPost, error) {
 	payload := models.WorkflowPost{}
-	decoder := json.NewDecoder(r.Body)
+	if err := decodeJSONBody(w, r, requestID, &payload); err != nil {
+		return nil, err
+	}
+	return &payload, nil
+}
+
+// decodeJSONBody strictly decodes the request body into dst (unknown fields are
+// rejected). On failure it renders a 400 response and returns the error.
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, requestID string, dst any) error {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&payload); err != nil {
+	if err := decoder.Decode(dst); err != nil {
 		slog.Error("failed to decode request body", "error", err.Error(), "requestID", requestID)
 		if renderErr := types.BadRequest(fmt.Errorf("invalid request body: %w", err)).Render(w, r); renderErr != nil {
 			slog.Error("error writing response", "error", renderErr.Error(), "requestID", requestID)
 		}
-		return nil, err
+		return err
 	}
-	return &payload, nil
+	return nil
 }
 
 // GetHealth returns the liveness status of the API.
